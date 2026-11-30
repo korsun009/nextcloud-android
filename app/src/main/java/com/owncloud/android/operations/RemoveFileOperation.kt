@@ -83,7 +83,12 @@ class RemoveFileOperation(
                 RemoveFileRemoteOperation(file.remotePath)
             }
 
-            result = operation.execute(client)
+            result = if (client != null && !file.isEncrypted) {
+                DavOperationQueue.tryExecute(client, "DELETE", file.remotePath, null, file)
+                    ?: operation.execute(client)
+            } else {
+                operation.execute(client)
+            }
             if (result.isSuccess || result.code == RemoteOperationResult.ResultCode.FILE_NOT_FOUND) {
                 localRemovalFailed = !storageManager.removeFile(file, true, true)
             }

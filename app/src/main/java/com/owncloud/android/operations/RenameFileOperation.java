@@ -82,11 +82,14 @@ public class RenameFileOperation extends SyncOperation {
                 return new RemoteOperationResult(ResultCode.INVALID_OVERWRITE);
             }
 
-            result = new RenameFileRemoteOperation(file.getFileName(),
-                                                   file.getRemotePath(),
-                                                   newName,
-                                                   file.isFolder())
-                .execute(client);
+            result = DavOperationQueue.tryExecute(client, "MOVE", file.getRemotePath(), newRemotePath, file);
+            if (result == null) {
+                result = new RenameFileRemoteOperation(file.getFileName(),
+                                                       file.getRemotePath(),
+                                                       newName,
+                                                       file.isFolder())
+                    .execute(client);
+            }
 
             if (result.isSuccess()) {
                 if (file.isFolder()) {

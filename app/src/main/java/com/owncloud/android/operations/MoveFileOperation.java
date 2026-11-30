@@ -63,7 +63,10 @@ public class MoveFileOperation extends SyncOperation {
         if (file.isFolder()) {
             targetPath += OCFile.PATH_SEPARATOR;
         }
-        RemoteOperationResult result = new MoveFileRemoteOperation(srcPath, targetPath, false).execute(client);
+        RemoteOperationResult result = DavOperationQueue.tryExecute(client, "MOVE", srcPath, targetPath, file);
+        if (result == null) {
+            result = new MoveFileRemoteOperation(srcPath, targetPath, false).execute(client);
+        }
 
         /// 3. local move
         if (result.isSuccess()) {
