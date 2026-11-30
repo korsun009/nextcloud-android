@@ -1057,22 +1057,24 @@ public class FileDataStorageManager {
         FileDataStorageManagerExtensionsKt.moveFiles(this, ocFile, targetPath, targetParentPath);
     }
 
-    public void copyLocalFile(OCFile ocFile, String targetPath) {
-        if (ocFile.fileExists() && !OCFile.ROOT_PATH.equals(ocFile.getFileName())) {
-            String localPath = FileStorageUtils.getDefaultSavePathFor(user.getAccountName(), ocFile);
-            File localFile = new File(localPath);
-            boolean copied = false;
-            String defaultSavePath = FileStorageUtils.getSavePath(user.getAccountName());
-            if (localFile.exists()) {
-                File targetFile = new File(defaultSavePath + targetPath);
-                File targetFolder = targetFile.getParentFile();
-                if (targetFolder != null && !targetFolder.exists() && !targetFolder.mkdirs()) {
-                    Log_OC.e(TAG, "Unable to create parent folder " + targetFolder.getAbsolutePath());
-                }
-                copied = FileStorageUtils.copyFile(localFile, targetFile);
-            }
-            Log_OC.d(TAG, "Local file COPIED : " + copied);
+    public boolean copyLocalFile(OCFile ocFile, String targetPath) {
+        if (!ocFile.fileExists() || OCFile.ROOT_PATH.equals(ocFile.getFileName())) {
+            return false;
         }
+        String localPath = FileStorageUtils.getDefaultSavePathFor(user.getAccountName(), ocFile);
+        File localFile = new File(localPath);
+        if (!localFile.exists()) {
+            return !ocFile.existsOnDevice();
+        }
+        String defaultSavePath = FileStorageUtils.getSavePath(user.getAccountName());
+        File targetFile = new File(defaultSavePath + targetPath);
+        File targetFolder = targetFile.getParentFile();
+        if (targetFolder != null && !targetFolder.exists() && !targetFolder.mkdirs()) {
+            Log_OC.e(TAG, "Unable to create parent folder " + targetFolder.getAbsolutePath());
+        }
+        boolean copied = FileStorageUtils.copyFile(localFile, targetFile);
+        Log_OC.d(TAG, "Local file COPIED : " + copied);
+        return copied;
     }
 
     /**

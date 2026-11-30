@@ -127,6 +127,15 @@ internal object DavOperationQueue {
                 }
 
                 definitiveDavResponse(code) -> {
+                    // Only this first transmission can fall back. A previously saved UUID only uses GET.
+                    if (code == HttpStatus.SC_CONFLICT && isModeChanged(
+                            method.getResponseHeader("Content-Type")?.value,
+                            method.getResponseBodyAsString(MAX_RESPONSE_BYTES)
+                        )
+                    ) {
+                        clearPending(preferences, key, pending.requestId)
+                        return null
+                    }
                     val result = davResult(operation, code, method)
                     clearPending(preferences, key, pending.requestId)
                     return result
@@ -150,6 +159,23 @@ internal object DavOperationQueue {
     fun markApplied(result: RemoteOperationResult<Receipt>?) {
         if (result?.isSuccess == true) {
             result.resultData?.let { clearPending(getPreferences(), it.key, it.requestId) }
+        }
+    }
+
+    @JvmStatic
+    fun isMoveLocallyReconciled(sourceStillCached: Boolean, originalId: String?, destinationId: String?): Boolean =
+        !sourceStillCached && !originalId.isNullOrEmpty() && originalId == destinationId
+
+    internal fun isModeChanged(contentType: String?, body: String?): Boolean {
+        val mediaType = contentType?.substringBefore(';')?.trim()
+        if (!mediaType.equals("application/json", ignoreCase = true) || body == null) {
+            return false
+        }
+        return try {
+            val response = JSONObject(body)
+            response.length() == 1 && response.optString("code") == "operation_mode_changed"
+        } catch (_: JSONException) {
+            false
         }
     }
 

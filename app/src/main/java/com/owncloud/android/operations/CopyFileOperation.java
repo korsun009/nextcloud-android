@@ -87,8 +87,9 @@ public class CopyFileOperation extends SyncOperation {
         /// 3. local copy
         if (result.isSuccess()) {
             DavOperationQueue.Receipt receipt = queuedResult == null ? null : queuedResult.getResultData();
-            getStorageManager().copyLocalFile(file, receipt == null ? targetPath : receipt.getDestination());
-            DavOperationQueue.markApplied(queuedResult);
+            if (getStorageManager().copyLocalFile(file, receipt == null ? targetPath : receipt.getDestination())) {
+                DavOperationQueue.markApplied(queuedResult);
+            }
         }
         // TODO handle ResultCode.PARTIAL_COPY_DONE in client Activity, for the moment
 

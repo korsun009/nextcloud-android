@@ -104,6 +104,24 @@ class DavOperationQueueTest {
         assertTrue(DavOperationQueue.canClearBeforeApply("failed", ResultCode.FORBIDDEN))
     }
 
+    @Test
+    fun requiresTheSameCachedObjectAtTheDestination() {
+        assertTrue(DavOperationQueue.isMoveLocallyReconciled(false, "file-1", "file-1"))
+        assertFalse(DavOperationQueue.isMoveLocallyReconciled(true, "file-1", "file-1"))
+        assertFalse(DavOperationQueue.isMoveLocallyReconciled(false, "file-1", null))
+        assertFalse(DavOperationQueue.isMoveLocallyReconciled(false, "file-1", "file-2"))
+    }
+
+    @Test
+    fun recognizesOnlyTheExplicitPrewriteModeConflict() {
+        val modeChanged = """{"code":"operation_mode_changed"}"""
+        assertTrue(DavOperationQueue.isModeChanged("application/json; charset=utf-8", modeChanged))
+        assertFalse(DavOperationQueue.isModeChanged("text/plain", modeChanged))
+        assertFalse(DavOperationQueue.isModeChanged("application/json", """{"code":"request_id_conflict"}"""))
+        assertFalse(DavOperationQueue.isModeChanged("application/json", """{"message":"operation_mode_changed"}"""))
+        assertFalse(DavOperationQueue.isModeChanged("application/json", null))
+    }
+
     @Test(expected = JSONException::class)
     fun refusesAnUnexpectedBatchShape() {
         DavOperationQueue.readQueueEntry("""{"ocs":{"data":{"entries":[]}}}""")

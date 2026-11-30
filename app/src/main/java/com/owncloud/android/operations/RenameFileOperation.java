@@ -96,6 +96,8 @@ public class RenameFileOperation extends SyncOperation {
             }
 
             if (result.isSuccess()) {
+                boolean queued = queuedResult != null && queuedResult.getResultData() != null;
+                boolean hadLocalCopy = queued && file.existsOnDevice();
                 if (file.isFolder()) {
                     getStorageManager().moveLocalFile(file, newRemotePath, parent);
                     file.setFileName(newName);
@@ -105,7 +107,16 @@ public class RenameFileOperation extends SyncOperation {
                 } else {
                     saveLocalFile(newRemotePath);
                 }
-                DavOperationQueue.markApplied(queuedResult);
+                if (queued) {
+                    OCFile destination = getStorageManager().getFileByPath(newRemotePath);
+                    boolean usableDestination = destination != null && (!hadLocalCopy || destination.existsOnDevice());
+                    if (DavOperationQueue.isMoveLocallyReconciled(
+                        getStorageManager().fileExists(remotePath), file.getRemoteId(),
+                        usableDestination ? destination.getRemoteId() : null
+                    )) {
+                        DavOperationQueue.markApplied(queuedResult);
+                    }
+                }
             }
 
         } catch (IOException e) {
