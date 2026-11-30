@@ -49,7 +49,6 @@ internal object DavOperationQueue {
     private const val STATUS_PATH = "/ocs/v2.php/apps/files/api/v1/operation-batches/"
     private const val STORE_NAME = "dav-operation-queue"
     private const val READ_TIMEOUT = 10_000
-    private const val MODE_TTL = 20_000L
     private const val POLL_TIMEOUT = 60_000L
     private const val POLL_INTERVAL = 1_000L
     private const val BACKGROUND_POLL_INTERVAL = 5_000L
@@ -59,7 +58,6 @@ internal object DavOperationQueue {
     private const val REDIRECTION_END = 399
     private val batchPath = Regex("[a-f0-9]{32}")
     private val requestPattern = Regex("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
-    private val cache = mutableMapOf<String, Pair<Long, Boolean>>()
 
     private data class Pending(val requestId: String, val destination: String?, val location: String? = null) {
         fun serialize(): String = JSONObject()
@@ -154,12 +152,8 @@ internal object DavOperationQueue {
     }
 
     private fun serverMode(client: OwnCloudClient, filesRoot: String): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        synchronized(this) {
-            cache[filesRoot]?.let { if (now - it.first < MODE_TTL) return it.second }
-        }
         val options = OptionsMethod(filesRoot.trimEnd('/') + "/")
-        val enabled = try {
+        return try {
             options.setRequestHeader(VERSION_HEADER, PROTOCOL_VERSION)
             val status = executeWithoutRedirect(client, options)
             status in HttpStatus.SC_OK until REDIRECTION_START &&
@@ -168,15 +162,10 @@ internal object DavOperationQueue {
                     options.getResponseHeader(MODE_HEADER)?.value
                 )
         } catch (_: IOException) {
-            return false
+            false
         } finally {
             options.releaseConnection()
         }
-        synchronized(this) {
-            cache.entries.removeAll { now - it.value.first >= MODE_TTL }
-            cache[filesRoot] = now to enabled
-        }
-        return enabled
     }
 
     internal fun recognizesServerMode(version: String?, mode: String?): Boolean =
