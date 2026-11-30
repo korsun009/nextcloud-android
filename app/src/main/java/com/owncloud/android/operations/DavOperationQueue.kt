@@ -59,6 +59,8 @@ internal object DavOperationQueue {
     private val batchPath = Regex("[a-f0-9]{32}")
     private val requestPattern = Regex("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
+    data class Receipt(val key: String, val requestId: String, val destination: String?)
+
     private data class Pending(val requestId: String, val destination: String?, val location: String? = null) {
         fun serialize(): String = JSONObject()
             .put("requestId", requestId)
@@ -79,7 +81,7 @@ internal object DavOperationQueue {
         source: String,
         destination: String?,
         file: OCFile
-    ): RemoteOperationResult<String>? {
+    ): RemoteOperationResult<Receipt>? {
         val remoteId = file.remoteId
         if (file.isEncrypted || remoteId.isNullOrEmpty() || source == destination) return null
         val fileId = try {
@@ -89,7 +91,7 @@ internal object DavOperationQueue {
         }
         val filesRoot = client.filesDavUri.toString()
         val key = operationKey(filesRoot, operation, source, destination, remoteId)
-        val preferences = MainApp.getAppContext().getSharedPreferences(STORE_NAME, Context.MODE_PRIVATE)
+        val preferences = getPreferences()
         val previous = synchronized(this) { preferences.getString(key, null) }
         if (previous != null) {
             return observeExisting(client, preferences, key, previous)
@@ -142,9 +144,18 @@ internal object DavOperationQueue {
         return observe(client, preferences, key, pending.copy(location = responseLocation))
     }
 
-    private fun executeWithoutRedirect(client: OwnCloudClient, method: HttpMethodBase): Int {
+    /** The caller has applied the successful operation to its local file state. */
+    @JvmStatic
+    @WorkerThread
+    fun markApplied(result: RemoteOperationResult<Receipt>?) {
+        if (result?.isSuccess == true) {
+            result.resultData?.let { clearPending(getPreferences(), it.key, it.requestId) }
+        }
+    }
+
+    private fun executeWithoutRedirect(client: OwnCloudClient, method: HttpMethodBase, timeout: Int = READ_TIMEOUT): Int {
         method.followRedirects = false
-        method.params.soTimeout = READ_TIMEOUT
+        method.params.soTimeout = timeout
         method.params.setParameter(HttpMethodParams.RETRY_HANDLER, DefaultHttpMethodRetryHandler(0, false))
         method.params.setParameter(HttpMethodParams.USER_AGENT, OwnCloudClientManagerFactory.getUserAgent())
         // OwnCloudClient's single-argument overload can follow redirects with account credentials.
@@ -192,7 +203,7 @@ internal object DavOperationQueue {
             code != HttpStatus.SC_REQUEST_TIMEOUT
     }
 
-    private fun davResult(operation: String, code: Int, method: DavMethodBase): RemoteOperationResult<String> {
+    private fun davResult(operation: String, code: Int, method: DavMethodBase): RemoteOperationResult<Receipt> {
         if (operation == "DELETE") {
             val deleted = code in HttpStatus.SC_OK until REDIRECTION_START || code == HttpStatus.SC_NOT_FOUND
             return RemoteOperationResult(deleted, method)
@@ -217,7 +228,7 @@ internal object DavOperationQueue {
         preferences: SharedPreferences,
         key: String,
         record: String
-    ): RemoteOperationResult<String> {
+    ): RemoteOperationResult<Receipt> {
         val pending = parsePending(record) ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
         return observe(client, preferences, key, pending)
     }
@@ -227,25 +238,27 @@ internal object DavOperationQueue {
         preferences: SharedPreferences,
         key: String,
         pending: Pending
-    ): RemoteOperationResult<String> {
+    ): RemoteOperationResult<Receipt> {
         val base = client.baseUri.toString()
         val url = resolveStatusUrl(base, pending.location)
             ?: base.trimEnd('/') + STATUS_PATH + "request/" + pending.requestId
         val started = SystemClock.elapsedRealtime()
-        var deadline = started + POLL_TIMEOUT
-        while (SystemClock.elapsedRealtime() < deadline) {
+        while (true) {
+            val remaining = observationTimeLeft(started, SystemClock.elapsedRealtime())
+            if (remaining == 0L) return RemoteOperationResult(ResultCode.TIMEOUT)
             val status = GetMethod(url)
             try {
                 status.setRequestHeader("OCS-APIRequest", "true")
                 status.setRequestHeader("Accept", "application/json")
-                val code = executeWithoutRedirect(client, status)
+                val code = executeWithoutRedirect(client, status, minOf(remaining.toInt(), READ_TIMEOUT))
                 if (code == HttpStatus.SC_OK) {
                     val (state, result) = readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
                     if (result != null) {
-                        clearResolved(preferences, key, pending.requestId, state, result)
-                        return RemoteOperationResult<String>(result).apply { resultData = pending.destination }
+                        return RemoteOperationResult<Receipt>(result).apply {
+                            if (isSuccess) resultData = Receipt(key, pending.requestId, pending.destination)
+                            if (canClearBeforeApply(state, result)) clearPending(preferences, key, pending.requestId)
+                        }
                     }
-                    deadline = SystemClock.elapsedRealtime() + POLL_TIMEOUT
                 } else if (code == HttpStatus.SC_UNAUTHORIZED || code == HttpStatus.SC_FORBIDDEN ||
                     code in REDIRECTION_START..REDIRECTION_END
                 ) {
@@ -260,15 +273,17 @@ internal object DavOperationQueue {
             }
 
             try {
-                val elapsed = SystemClock.elapsedRealtime() - started
-                Thread.sleep(if (elapsed < BACKGROUND_POLL_AFTER) POLL_INTERVAL else BACKGROUND_POLL_INTERVAL)
+                val now = SystemClock.elapsedRealtime()
+                val interval = if (now - started < BACKGROUND_POLL_AFTER) POLL_INTERVAL else BACKGROUND_POLL_INTERVAL
+                Thread.sleep(minOf(interval, observationTimeLeft(started, now)))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return RemoteOperationResult(ResultCode.CANCELLED)
             }
         }
-        return RemoteOperationResult(ResultCode.TIMEOUT)
     }
+
+    internal fun observationTimeLeft(started: Long, now: Long): Long = (POLL_TIMEOUT - (now - started)).coerceAtLeast(0)
 
     internal fun readQueueEntry(body: String): Pair<String, ResultCode?> {
         val entries = JSONObject(body).getJSONObject("ocs").getJSONObject("data").getJSONArray("entries")
@@ -278,17 +293,8 @@ internal object DavOperationQueue {
         return state to queuedResult(state, entry.optString("error"))
     }
 
-    private fun clearResolved(
-        preferences: SharedPreferences,
-        key: String,
-        requestId: String,
-        state: String,
-        result: ResultCode
-    ) {
-        if (state != "uncertain" && result != ResultCode.WRONG_SERVER_RESPONSE) {
-            clearPending(preferences, key, requestId)
-        }
-    }
+    internal fun canClearBeforeApply(state: String, result: ResultCode): Boolean =
+        state != "uncertain" && result != ResultCode.OK && result != ResultCode.WRONG_SERVER_RESPONSE
 
     internal fun queuedResult(state: String, error: String): ResultCode? = when (state) {
         "queued", "running" -> null
@@ -359,6 +365,9 @@ internal object DavOperationQueue {
 
     private fun savePending(preferences: SharedPreferences, key: String, pending: Pending): Boolean =
         preferences.edit().putString(key, pending.serialize()).commit()
+
+    private fun getPreferences(): SharedPreferences =
+        MainApp.getAppContext().getSharedPreferences(STORE_NAME, Context.MODE_PRIVATE)
 
     private fun updateLocation(preferences: SharedPreferences, key: String, pending: Pending) {
         synchronized(this) {

@@ -82,13 +82,17 @@ public class RenameFileOperation extends SyncOperation {
                 return new RemoteOperationResult(ResultCode.INVALID_OVERWRITE);
             }
 
-            result = DavOperationQueue.tryExecute(client, "MOVE", file.getRemotePath(), newRemotePath, file);
-            if (result == null) {
+            RemoteOperationResult<DavOperationQueue.Receipt> queuedResult = DavOperationQueue.tryExecute(
+                client, "MOVE", file.getRemotePath(), newRemotePath, file
+            );
+            if (queuedResult == null) {
                 result = new RenameFileRemoteOperation(file.getFileName(),
                                                        file.getRemotePath(),
                                                        newName,
                                                        file.isFolder())
                     .execute(client);
+            } else {
+                result = queuedResult;
             }
 
             if (result.isSuccess()) {
@@ -101,6 +105,7 @@ public class RenameFileOperation extends SyncOperation {
                 } else {
                     saveLocalFile(newRemotePath);
                 }
+                DavOperationQueue.markApplied(queuedResult);
             }
 
         } catch (IOException e) {

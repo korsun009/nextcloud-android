@@ -83,14 +83,15 @@ class RemoveFileOperation(
                 RemoveFileRemoteOperation(file.remotePath)
             }
 
-            result = if (client != null && !file.isEncrypted) {
+            val queuedResult = if (client != null && !file.isEncrypted) {
                 DavOperationQueue.tryExecute(client, "DELETE", file.remotePath, null, file)
-                    ?: operation.execute(client)
             } else {
-                operation.execute(client)
+                null
             }
+            result = queuedResult ?: operation.execute(client)
             if (result.isSuccess || result.code == RemoteOperationResult.ResultCode.FILE_NOT_FOUND) {
                 localRemovalFailed = !storageManager.removeFile(file, true, true)
+                if (!localRemovalFailed) DavOperationQueue.markApplied(queuedResult)
             }
         }
 

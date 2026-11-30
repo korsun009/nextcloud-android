@@ -77,7 +77,7 @@ public class CopyFileOperation extends SyncOperation {
             }
         }
         
-        RemoteOperationResult<String> queuedResult = DavOperationQueue.tryExecute(
+        RemoteOperationResult<DavOperationQueue.Receipt> queuedResult = DavOperationQueue.tryExecute(
             client, "COPY", srcPath, targetPath, file
         );
         RemoteOperationResult<?> result = queuedResult == null
@@ -86,8 +86,9 @@ public class CopyFileOperation extends SyncOperation {
 
         /// 3. local copy
         if (result.isSuccess()) {
-            String completedPath = queuedResult == null ? null : queuedResult.getResultData();
-            getStorageManager().copyLocalFile(file, completedPath == null ? targetPath : completedPath);
+            DavOperationQueue.Receipt receipt = queuedResult == null ? null : queuedResult.getResultData();
+            getStorageManager().copyLocalFile(file, receipt == null ? targetPath : receipt.getDestination());
+            DavOperationQueue.markApplied(queuedResult);
         }
         // TODO handle ResultCode.PARTIAL_COPY_DONE in client Activity, for the moment
 

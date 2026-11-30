@@ -89,6 +89,21 @@ class DavOperationQueueTest {
         assertNotEquals(copy, DavOperationQueue.operationKey(root, "COPY", "/file.txt", "/file (3).txt", "file-2"))
     }
 
+    @Test
+    fun appliesOneDeadlineAcrossConsecutiveStatusReads() {
+        assertEquals(60_000L, DavOperationQueue.observationTimeLeft(1_000L, 1_000L))
+        assertEquals(1L, DavOperationQueue.observationTimeLeft(1_000L, 60_999L))
+        assertEquals(0L, DavOperationQueue.observationTimeLeft(1_000L, 61_000L))
+        assertEquals(0L, DavOperationQueue.observationTimeLeft(1_000L, 80_000L))
+    }
+
+    @Test
+    fun retainsSuccessfulReceiptUntilLocalStateIsApplied() {
+        assertFalse(DavOperationQueue.canClearBeforeApply("succeeded", ResultCode.OK))
+        assertFalse(DavOperationQueue.canClearBeforeApply("uncertain", ResultCode.UNKNOWN_ERROR))
+        assertTrue(DavOperationQueue.canClearBeforeApply("failed", ResultCode.FORBIDDEN))
+    }
+
     @Test(expected = JSONException::class)
     fun refusesAnUnexpectedBatchShape() {
         DavOperationQueue.readQueueEntry("""{"ocs":{"data":{"entries":[]}}}""")
