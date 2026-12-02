@@ -11,6 +11,8 @@ Uploading file contents, restoring an item from the trash, encrypted operations 
 
 The current process remembers up to 50 finished operations per account, including a DAV operation whose compact server receipt leaves the visible history after completion. Receipt recovery updates the same request. The panel combines local and server records by batch ID and shows active operations first. Restarting the process clears this local history. The panel then displays the records still available from the server. An unconfirmed response never creates a successful entry.
 
+On servers advertising compact native trash receipts, the Android app remembers the result of a selected purge or full trash snapshot under the same account and request. The panel shows the actual count and up to 100 individual results, keeping failed items first when the preview fills. It uses a name observed while the job was active, or the item's number if the server has already removed its path. Every item contributes to the outcome, including entries outside the preview. Servers without this extension continue to provide their existing trash history.
+
 When a server handles the DAV request synchronously, a 207 Multi-Status response must confirm every child before the app marks the operation successful. A partial response or an unreadable outcome keeps the pending request for a status check before another mutation can be attempted.
 
 ## Verification

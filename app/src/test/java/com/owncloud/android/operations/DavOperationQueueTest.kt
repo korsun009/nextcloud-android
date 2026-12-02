@@ -227,7 +227,8 @@ class DavOperationQueueTest {
     }
     private fun trash(status: String, vararg entries: String): Pair<String, ResultCode?> {
         val list = entries.joinToString(",") { """{"status":"$it"}""" }
-        return DavOperationQueue.readTrashResult("""{"ocs":{"data":{"status":"$status","entries":[$list]}}}""".reader())
+        val snapshot = DavOperationQueue.readTrashResult("""{"ocs":{"data":{"status":"$status","entries":[$list]}}}""".reader())
+        return snapshot.state to snapshot.result
     }
 
     @Test
@@ -254,6 +255,69 @@ class DavOperationQueueTest {
         val longName = "q".repeat(4090)
         val rows = List(48) { """{"source":"$longName","status":"succeeded","error":null}""" }.joinToString(",")
         val response = """{"ocs":{"meta":{"status":"ok"},"data":{"entries":[$rows],"status":"completed"}}}"""
-        assertEquals("succeeded" to ResultCode.OK, DavOperationQueue.readTrashResult(response.reader()))
+        val snapshot = DavOperationQueue.readTrashResult(response.reader())
+        assertEquals("succeeded" to ResultCode.OK, snapshot.state to snapshot.result)
+    }
+
+    @Test
+    fun nativeTrashPreservesTheConfirmedOutcomeAndBoundedOrdinalDetails() {
+        val count = DavOperationQueue.MAX_TRASH_DETAILS + 2
+        val rows = (0 until count).joinToString(",") { n ->
+            val name = if (n == 0) "trashbin/u/trash/file%20A+.txt" else ""
+            val state = if (n == count - 1) "conflict" else "succeeded"
+            """{"status":"$state","ordinal":$n,"source":"$name"}"""
+        }
+        val id = "b".repeat(32)
+        val body = """{"ocs":{"data":{"status":"completed","id":"$id","total":$count,"entries":[$rows]}}}"""
+        val result = DavOperationQueue.readTrashResult(body.reader(), compact = true, knownNames = mapOf(0 to "earlier", 1 to "seen.txt"))
+        assertEquals(id, result.id)
+        assertEquals(count, result.total)
+        assertEquals("file A+.txt", result.entries.getValue(0).name)
+        assertEquals("seen.txt", result.entries.getValue(1).name)
+        assertEquals("#3", result.entries.getValue(2).name)
+        assertEquals("conflict", result.entries.getValue(count - 1).state)
+        assertEquals(DavOperationQueue.MAX_TRASH_DETAILS, result.entries.size)
+        assertEquals(ResultCode.CONFLICT, result.result)
+    }
+
+    @Test(expected = JSONException::class)
+    fun invalidNativeTrashCountCannotBecomeSuccess() {
+        val id = "a".repeat(32)
+        val body = """{"ocs":{"data":{"id":"$id","total":1,"status":"completed","entries":[]}}}"""
+        DavOperationQueue.readTrashResult(body.reader(), compact = true)
+    }
+
+    @Test(expected = JSONException::class)
+    fun invalidNativeOrdinalCannotReuseAnotherFilesName() {
+        val id = "a".repeat(32)
+        val body = """{"ocs":{"data":{"id":"$id","total":1,"status":"completed","entries":[{"ordinal":1,"status":"succeeded"}]}}}"""
+        DavOperationQueue.readTrashResult(body.reader(), compact = true, knownNames = mapOf(0 to "other.txt"))
+    }
+
+    @Test(expected = JSONException::class)
+    fun nativeTrashFirstResponseMustMatchItsSavedAcceptance() {
+        val id = "a".repeat(32)
+        val body = """{"ocs":{"data":{"id":"$id","total":0,"status":"completed","entries":[]}}}"""
+        DavOperationQueue.readTrashResult(body.reader(), compact = true, expectedBatch = "b".repeat(32))
+    }
+
+    @Test
+    fun malformedCompletedTrashKeepsTheRequestForReconciliation() {
+        for (invalid in listOf("running", "queued", "unexpected")) {
+            val id = "a".repeat(32)
+            val body = """{"ocs":{"data":{"id":"$id","total":1,"status":"completed","entries":[{"ordinal":0,"status":"$invalid"}]}}}"""
+            val snapshot = DavOperationQueue.readTrashResult(body.reader(), compact = true)
+            assertEquals(ResultCode.WRONG_SERVER_RESPONSE, snapshot.result)
+            assertFalse(DavOperationQueue.canClearBeforeApply(snapshot.state, checkNotNull(snapshot.result)))
+        }
+    }
+
+    @Test
+    fun nativeReceiptHeaderIsExplicitOnTheOcsRequest() {
+        val request = org.apache.commons.httpclient.methods.GetMethod("https://example.test/receipt")
+        DavOperationQueue.nativeTrashHeaders(request)
+        assertEquals("true", request.getRequestHeader("OCS-APIRequest").value)
+        assertEquals("1", request.getRequestHeader("X-NC-Operation-Queue").value)
+        assertEquals("android", request.getRequestHeader("X-NC-Operation-Client").value)
     }
 }

@@ -29,7 +29,8 @@ internal object FileOperationMonitor {
         val state: String,
         val total: Int,
         val done: Int?,
-        val name: String?
+        val name: String?,
+        val entries: List<Entry>? = null
     )
     data class Entry(val name: String, val state: String)
 
@@ -41,7 +42,7 @@ internal object FileOperationMonitor {
             val entries = accounts.getOrPut(account) { LinkedHashMap() }
             entries.remove(requestId)
             entries[requestId] = batch
-            val completed = entries.filterValues { it.done == 1 }.keys
+            val completed = entries.filterValues { it.done == it.total }.keys
             completed.take((completed.size - 50).coerceAtLeast(0)).forEach(entries::remove)
         }
 
@@ -50,6 +51,15 @@ internal object FileOperationMonitor {
     }
 
     private val history = History()
+
+    fun rememberTrash(account: String, requestId: String, snapshot: DavOperationQueue.TrashObservation, name: String?) {
+        val id = snapshot.id ?: return
+        val entries = if (name != null && snapshot.total == 1) listOf(Entry(name, snapshot.state)) else snapshot.entries.values.toList()
+        history.put(
+            account, requestId,
+            Batch(id, if (name == null) "empty-trash" else "purge", snapshot.state, snapshot.total, snapshot.total, name, entries)
+        )
+    }
 
     fun rememberDav(
         account: String,

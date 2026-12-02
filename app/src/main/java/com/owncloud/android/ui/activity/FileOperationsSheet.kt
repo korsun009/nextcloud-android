@@ -90,7 +90,7 @@ class FileOperationsSheet : BottomSheetDialogFragment() {
                             }
                             val selected = expanded?.let { id -> local.find { it.id == id } }
                             val id = expanded?.takeIf { id -> remote.any { it.id == id } }
-                            val entries = if (selected != null && selected.name != null) {
+                            val entries = selected?.entries ?: if (selected != null && selected.name != null) {
                                 listOf(FileOperationMonitor.Entry(selected.name, selected.state))
                             } else {
                                 id?.let { FileOperationMonitor.details(client, it) } ?: emptyList()
@@ -154,6 +154,11 @@ class FileOperationsSheet : BottomSheetDialogFragment() {
         for (entry in items.take(visibleEntries)) {
             list.addView(MaterialTextView(requireContext()).apply {
                 text = getString(R.string.file_operations_item, entry.name, getString(stateLabel(entry.state)))
+            })
+        }
+        if (batch.entries != null && batch.entries.size < batch.total && visibleEntries >= items.size) {
+            list.addView(MaterialTextView(requireContext()).apply {
+                text = getString(R.string.file_operations_details_shown, batch.entries.size, batch.total)
             })
         }
         if (items.size > visibleEntries) {

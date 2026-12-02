@@ -46,6 +46,10 @@ import java.util.UUID
  */
 internal object DavOperationQueue {
     private const val VERSION_HEADER = "X-NC-Operation-Queue"
+    private const val CLIENT_HEADER = "X-NC-Operation-Client"
+    private const val RECEIPT_HEADER = "X-NC-Operation-Receipt"
+    private const val COMPACT_RECEIPT = "compact-v1"
+    internal const val MAX_TRASH_DETAILS = 100
     private const val MODE_HEADER = "X-NC-Operation-Mode"
     private const val REQUEST_HEADER = "X-NC-Operation-Request-Id"
     private const val FILE_ID_HEADER = "X-NC-Operation-File-Id"
@@ -177,14 +181,18 @@ internal object DavOperationQueue {
 
     /** Returns null when the caller can use the original synchronous trash handler. */
     @WorkerThread
-    fun tryTrash(client: OwnCloudClient, path: String?, identity: String?): RemoteOperationResult<Receipt>? {
+    fun tryTrash(client: OwnCloudClient, path: String?, identity: String?, name: String? = null): RemoteOperationResult<Receipt>? {
         val root = client.filesDavUri.toString()
         val key = operationKey(root, "TRASH", path.orEmpty(), null, identity.orEmpty())
         val prefs = getPreferences()
         val pending = Pending(UUID.randomUUID().toString(), null)
+        val displayName = name ?: path?.trimEnd('/')?.substringAfterLast('/')
+        fun observeTrash(record: Pending, preview: Map<Int, String> = emptyMap()) = observe(client, prefs, key, record, preview, onTrash = { snapshot ->
+            FileOperationMonitor.rememberTrash(root, record.requestId, snapshot, displayName)
+        })
         fun resume(record: String): RemoteOperationResult<Receipt> {
             val parsed = parsePending(record) ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
-            return observe(client, prefs, key, parsed, trash = true)
+            return observeTrash(parsed)
         }
         prefs.getString(key, null)?.let { return resume(it) }
         val mode = discoverMode(client, root)
@@ -194,9 +202,11 @@ internal object DavOperationQueue {
         val endpoint = client.baseUri.toString().trimEnd('/') + STATUS_PATH
         // Check the lookup route before mutating, so a lost response remains recoverable.
         val lookup = GetMethod(endpoint + "client-request/" + pending.requestId + "?format=json")
+        val compact: Boolean
         try {
-            lookup.setRequestHeader("OCS-APIRequest", "true")
+            nativeTrashHeaders(lookup)
             val status = executeWithoutRedirect(client, lookup)
+            compact = lookup.getResponseHeader(RECEIPT_HEADER)?.value == COMPACT_RECEIPT
             if (status == HttpStatus.SC_NOT_FOUND || status == HttpStatus.SC_METHOD_NOT_ALLOWED) {
                 if (ocsCode(lookup.getResponseBodyAsString(MAX_RESPONSE_BYTES)) != "operation_batch_not_found") return null
             } else {
@@ -223,10 +233,20 @@ internal object DavOperationQueue {
 
         val url = if (path == null) endpoint + "empty-trash" else endpoint.trimEnd('/')
         val post = PostMethod(url + "?format=json")
+        var accepted = pending
+        var preview = emptyMap<Int, String>()
         try {
-            post.setRequestHeader("OCS-APIRequest", "true")
+            nativeTrashHeaders(post)
             post.requestEntity = StringRequestEntity(payload.toString(), "application/json", "UTF-8")
             val code = executeWithoutRedirect(client, post)
+            if (compact && code == HttpStatus.SC_ACCEPTED) {
+                post.responseBodyAsStream?.bufferedReader(Charsets.UTF_8)?.use {
+                    val snapshot = readTrashResult(it, compact = true)
+                    accepted = pending.copy(location = endpoint + checkNotNull(snapshot.id))
+                    updateLocation(prefs, key, accepted)
+                    preview = snapshot.entries.mapValues { item -> item.value.name }
+                }
+            }
             if (definitiveDavResponse(code) && code >= HttpStatus.SC_BAD_REQUEST) {
                 val reason = ocsCode(post.getResponseBodyAsString(MAX_RESPONSE_BYTES))
                 clearPending(prefs, key, pending.requestId)
@@ -235,10 +255,20 @@ internal object DavOperationQueue {
             }
         } catch (_: IOException) {
             // Recover only by UUID. Repeating an empty-trash mutation could include newer deletions.
+        } catch (_: JSONException) {
+            // A malformed acceptance cannot establish the batch identity. Look up this request's UUID.
+        } catch (_: IllegalStateException) {
+            // JsonReader rejects malformed property types.
         } finally {
             post.releaseConnection()
         }
-        return observe(client, prefs, key, pending, trash = true)
+        return observeTrash(accepted, preview)
+    }
+
+    internal fun nativeTrashHeaders(method: HttpMethodBase) {
+        method.setRequestHeader("OCS-APIRequest", "true")
+        method.setRequestHeader(VERSION_HEADER, PROTOCOL_VERSION)
+        method.setRequestHeader(CLIENT_HEADER, "android")
     }
 
     private fun ocsCode(body: String?): String? = try {
@@ -247,10 +277,28 @@ internal object DavOperationQueue {
         null
     }
 
-    /** A trash snapshot may contain thousands of entries. Read only their outcomes. */
-    internal fun readTrashResult(reader: java.io.Reader): Pair<String, ResultCode?> {
+    internal data class TrashObservation(
+        val id: String?,
+        val total: Int,
+        val entries: Map<Int, FileOperationMonitor.Entry>,
+        val state: String,
+        val result: ResultCode?
+    )
+
+    /** Read every outcome, retaining bounded names and details for the compact native receipt. */
+    internal fun readTrashResult(
+        reader: java.io.Reader,
+        compact: Boolean = false,
+        knownNames: Map<Int, String> = emptyMap(),
+        expectedBatch: String? = null
+    ): TrashObservation {
         val json = com.google.gson.stream.JsonReader(reader)
         var status: String? = null
+        var id: String? = null
+        var total = -1
+        var count = 0
+        val entries = linkedMapOf<Int, FileOperationMonitor.Entry>()
+        val replaceable = ArrayDeque<Int>()
         var sawEntries = false
         var failure: Pair<String, ResultCode?>? = null
         fun fields(consume: (String) -> Unit) {
@@ -262,6 +310,8 @@ internal object DavOperationQueue {
             if (outer != "ocs") json.skipValue() else fields { key ->
                 if (key != "data") json.skipValue() else fields { field ->
                     when (field) {
+                        "id" -> id = json.nextString()
+                        "total" -> total = json.nextString().toIntOrNull() ?: throw JSONException("Invalid trash total")
                         "status" -> status = json.nextString()
                         "entries" -> {
                             sawEntries = true
@@ -269,13 +319,34 @@ internal object DavOperationQueue {
                             while (json.hasNext()) {
                                 var state = ""
                                 var error = ""
+                                var source = ""
+                                var ordinal = -1
                                 fields { property ->
                                     when {
                                         property == "status" -> state = json.nextString()
+                                        compact && property == "ordinal" ->
+                                            ordinal = json.nextString().toIntOrNull() ?: throw JSONException("Invalid trash ordinal")
+                                        compact && property == "source" -> source = json.nextString()
                                         property == "error" && json.peek() == com.google.gson.stream.JsonToken.STRING -> error = json.nextString()
                                         else -> json.skipValue()
                                     }
                                 }
+                                if (compact && ordinal != count) throw JSONException("Unexpected trash entry ordinal")
+                                val issue = state != "succeeded" && state != "running" && state != "queued"
+                                if (compact && (entries.size < MAX_TRASH_DETAILS || (issue && replaceable.isNotEmpty()))) {
+                                    if (entries.size == MAX_TRASH_DETAILS) entries.remove(replaceable.removeLast())
+                                    val encoded = source.trimEnd('/').substringAfterLast('/')
+                                    val label = if (encoded.isEmpty()) knownNames[count].orEmpty() else {
+                                        try {
+                                            java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")
+                                        } catch (_: IllegalArgumentException) {
+                                            encoded
+                                        }
+                                    }
+                                    entries[count] = FileOperationMonitor.Entry(label.ifEmpty { "#${count + 1}" }, state)
+                                    if (!issue) replaceable.addLast(count)
+                                }
+                                count++
                                 if (state != "succeeded") {
                                     val result = queuedResult(state, error) ?: ResultCode.WRONG_SERVER_RESPONSE
                                     if (failure == null || state == "uncertain" || result == ResultCode.WRONG_SERVER_RESPONSE) {
@@ -290,11 +361,15 @@ internal object DavOperationQueue {
                 }
             }
         }
-        return when (status) {
+        if ((expectedBatch != null && id != expectedBatch) || (compact && (id?.matches(batchPath) != true || count != total))) {
+            throw JSONException("Invalid compact trash receipt")
+        }
+        val (state, result) = when (status) {
             "queued", "running" -> status.orEmpty() to null
             "completed" if sawEntries -> failure ?: ("succeeded" to ResultCode.OK)
             else -> status.orEmpty() to ResultCode.WRONG_SERVER_RESPONSE
         }
+        return TrashObservation(id, count, entries, state, result)
     }
 
     /** The caller has applied the successful operation to its local file state. */
@@ -423,14 +498,19 @@ internal object DavOperationQueue {
         preferences: SharedPreferences,
         key: String,
         pending: Pending,
-        trash: Boolean = false,
+        preview: Map<Int, String> = emptyMap(),
+        onTrash: ((TrashObservation) -> Unit)? = null,
         onDavCompletion: (QueueEntry) -> Unit = {}
     ): RemoteOperationResult<Receipt> {
         val base = client.baseUri.toString()
+        val trash = onTrash != null
+        var knownTrashNames = preview
         val lookup = base.trimEnd('/') + STATUS_PATH + (if (trash) "client-request/" else "request/") + pending.requestId
         val location = resolveStatusUrl(base, pending.location)
         val expectedBatch = location?.substringAfterLast('/')
-        var url = location ?: lookup
+        var knownTrashBatch = expectedBatch
+        // The native trash lookup returns a compact receipt header specific to the client request.
+        var url = if (trash) lookup else location ?: lookup
         val started = SystemClock.elapsedRealtime()
         var lastConfirmed = started
         var missingSince: Long? = null
@@ -448,6 +528,7 @@ internal object DavOperationQueue {
             val status = GetMethod(url)
             try {
                 status.setRequestHeader("OCS-APIRequest", "true")
+                if (trash) nativeTrashHeaders(status)
                 status.setRequestHeader("Accept", "application/json")
                 val code = executeWithoutRedirect(client, status, minOf(remaining.toInt(), READ_TIMEOUT))
                 val missing = code == HttpStatus.SC_NOT_FOUND && isMissingReceipt(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
@@ -459,7 +540,14 @@ internal object DavOperationQueue {
                 if (code == HttpStatus.SC_OK) {
                     val (state, result) = if (trash) {
                         val stream = status.responseBodyAsStream ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
-                        stream.bufferedReader(Charsets.UTF_8).use(::readTrashResult)
+                        val compact = status.getResponseHeader(RECEIPT_HEADER)?.value == COMPACT_RECEIPT
+                        val snapshot = stream.bufferedReader(Charsets.UTF_8).use { readTrashResult(it, compact, knownTrashNames, knownTrashBatch) }
+                        if (compact) {
+                            knownTrashBatch = snapshot.id
+                            knownTrashNames = snapshot.entries.mapValues { it.value.name }
+                            if (snapshot.result != null && snapshot.result != ResultCode.WRONG_SERVER_RESPONSE) onTrash(snapshot)
+                        }
+                        snapshot.state to snapshot.result
                     } else {
                         val entry = readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES), expectedBatch)
                         if (entry.result != null && entry.result != ResultCode.WRONG_SERVER_RESPONSE) onDavCompletion(entry)

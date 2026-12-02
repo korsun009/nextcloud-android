@@ -1645,5 +1645,6 @@
     <string name="server_not_allowed">Server not allowed</string>
     <string name="run_two_way_sync">Run sync now</string>
     <string name="file_operations_count">%1$s · %2$s · %3$d</string>
+    <string name="file_operations_details_shown">Showing %1$d of %2$d items</string>
     <string name="file_operations_item">%1$s · %2$s</string>
 </resources>

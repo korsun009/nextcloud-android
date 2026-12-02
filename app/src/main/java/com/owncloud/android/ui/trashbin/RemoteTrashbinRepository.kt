@@ -48,7 +48,7 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
         override fun doInBackground(vararg voids: Void?): Boolean = try {
             val client = clientFactory.create(user)
             val entry = requireNotNull(file)
-            val queued = DavOperationQueue.tryTrash(client, entry.fullRemotePath, entry.remoteId)
+            val queued = DavOperationQueue.tryTrash(client, entry.fullRemotePath, entry.remoteId, entry.fileName)
             if (queued == null) {
                 FileOperationMonitor.executeLocal(client, "purge", entry.fileName) {
                     RemoveTrashbinFileRemoteOperation(entry.fullRemotePath).execute(client)

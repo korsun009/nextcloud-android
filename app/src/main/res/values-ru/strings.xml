@@ -1480,4 +1480,5 @@
         <item quantity="many">Экспорт начат (%d файлов)</item>
         <item quantity="other">Экспорт начат (%d файла)</item>
     </plurals>
+    <string name="file_operations_details_shown">Показано %1$d из %2$d</string>
 </resources>
