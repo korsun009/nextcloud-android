@@ -1236,6 +1236,11 @@ class FileDisplayActivity :
             true
         }
 
+        R.id.action_file_operations -> {
+            FileOperationsSheet().show(supportFragmentManager, "fileOperations")
+            true
+        }
+
         R.id.action_current_folder_actions -> {
             openCurrentFolderActions()
             true

@@ -20,6 +20,39 @@ class DavOperationQueueTest {
     private val path = "/nextcloud/ocs/v2.php/apps/files/api/v1/operation-batches/1234567890abcdef1234567890abcdef"
 
     @Test
+    fun longRunningOperationRetainsAFreshObservationWindowAfterEachServerConfirmation() {
+        var lastConfirmed = 0L
+        for (now in 5_000L..130_000L step 5_000L) {
+            assertTrue(DavOperationQueue.observationTimeLeft(lastConfirmed, now) > 0L)
+            assertNull(DavOperationQueue.queuedResult("running", ""))
+            lastConfirmed = now
+        }
+        assertEquals(0L, DavOperationQueue.observationTimeLeft(lastConfirmed, 190_000L))
+    }
+
+    @Test
+    fun negotiationKeepsTransportFailuresSeparateFromAConfirmedLegacyServer() {
+        assertEquals(DavOperationQueue.Mode.CLIENT, DavOperationQueue.classifyMode(200, null, null))
+        assertEquals(DavOperationQueue.Mode.CLIENT, DavOperationQueue.classifyMode(200, "1", "client"))
+        assertEquals(DavOperationQueue.Mode.CLIENT, DavOperationQueue.classifyMode(405, null, null))
+        assertEquals(DavOperationQueue.Mode.SERVER, DavOperationQueue.classifyMode(200, "1", "server"))
+        assertEquals(DavOperationQueue.Mode.INVALID, DavOperationQueue.classifyMode(200, "1", null))
+        assertEquals(DavOperationQueue.Mode.UNAUTHORIZED, DavOperationQueue.classifyMode(401, null, null))
+        assertEquals(DavOperationQueue.Mode.FORBIDDEN, DavOperationQueue.classifyMode(403, null, null))
+        for (status in listOf(302, 429, 502, 503)) {
+            assertEquals(DavOperationQueue.Mode.UNAVAILABLE, DavOperationQueue.classifyMode(status, null, null))
+        }
+    }
+
+    @Test
+    fun onlyTheExplicitMissingReceiptResponseAllowsAnotherUserAction() {
+        assertTrue(DavOperationQueue.isMissingReceipt("""{"ocs":{"data":{"code":"operation_batch_not_found"}}}"""))
+        assertFalse(DavOperationQueue.isMissingReceipt("""{"ocs":{"data":{"code":"operation_forbidden"}}}"""))
+        assertFalse(DavOperationQueue.isMissingReceipt("<html>404</html>"))
+        assertFalse(DavOperationQueue.isMissingReceipt(null))
+    }
+
+    @Test
     fun advertisesOnlyTheSupportedServerMode() {
         assertTrue(DavOperationQueue.recognizesServerMode("1", "server"))
         assertFalse(DavOperationQueue.recognizesServerMode("1", "client"))
@@ -125,5 +158,36 @@ class DavOperationQueueTest {
     @Test(expected = JSONException::class)
     fun refusesAnUnexpectedBatchShape() {
         DavOperationQueue.readQueueEntry("""{"ocs":{"data":{"entries":[]}}}""")
+    }
+    private fun trash(status: String, vararg entries: String): Pair<String, ResultCode?> {
+        val list = entries.joinToString(",") { """{"status":"$it"}""" }
+        return DavOperationQueue.readTrashResult("""{"ocs":{"data":{"status":"$status","entries":[$list]}}}""".reader())
+    }
+
+    @Test
+    fun acceptsAnEmptyOrFullyCompletedTrashSnapshot() {
+        assertEquals("succeeded" to ResultCode.OK, trash("completed"))
+        assertEquals("succeeded" to ResultCode.OK, trash("completed", "succeeded", "succeeded"))
+    }
+
+    @Test
+    fun reportsPendingAndPartialTrashOperations() {
+        assertEquals("queued" to null, trash("queued"))
+        assertEquals("running" to null, trash("running", "succeeded", "running"))
+        assertEquals("conflict" to ResultCode.CONFLICT, trash("completed", "succeeded", "conflict"))
+    }
+
+    @Test
+    fun retainsAnUncertainTrashSnapshotEvenWhenAnEarlierEntryFailed() {
+        assertEquals("uncertain" to ResultCode.UNKNOWN_ERROR, trash("completed", "failed", "uncertain"))
+        assertEquals("running" to ResultCode.WRONG_SERVER_RESPONSE, trash("completed", "running"))
+        assertEquals("unexpected" to ResultCode.WRONG_SERVER_RESPONSE, trash("unexpected"))
+    }
+    @Test
+    fun readsLargeTrashResultsAndIgnoresUnrelatedOcsFields() {
+        val longName = "q".repeat(4090)
+        val rows = List(48) { """{"source":"$longName","status":"succeeded","error":null}""" }.joinToString(",")
+        val response = """{"ocs":{"meta":{"status":"ok"},"data":{"entries":[$rows],"status":"completed"}}}"""
+        assertEquals("succeeded" to ResultCode.OK, DavOperationQueue.readTrashResult(response.reader()))
     }
 }

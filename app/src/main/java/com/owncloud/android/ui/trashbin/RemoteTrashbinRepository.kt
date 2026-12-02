@@ -17,6 +17,8 @@ import androidx.annotation.StringRes
 import com.nextcloud.client.account.User
 import com.nextcloud.client.network.ClientFactory
 import com.nextcloud.client.network.ClientFactory.CreationException
+import com.owncloud.android.operations.FileOperationMonitor
+import com.owncloud.android.operations.DavOperationQueue
 import com.owncloud.android.R
 import com.owncloud.android.lib.common.operations.RemoteOperationResult.ResultCode
 import com.owncloud.android.lib.common.utils.Log_OC
@@ -45,9 +47,16 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
         @Deprecated("Deprecated in Java")
         override fun doInBackground(vararg voids: Void?): Boolean = try {
             val client = clientFactory.create(user)
-            val result = RemoveTrashbinFileRemoteOperation(file!!.fullRemotePath)
-                .execute(client)
-            result.isSuccess
+            val entry = requireNotNull(file)
+            val queued = DavOperationQueue.tryTrash(client, entry.fullRemotePath, entry.remoteId)
+            if (queued == null) {
+                FileOperationMonitor.executeLocal(client, "purge", entry.fileName) {
+                    RemoveTrashbinFileRemoteOperation(entry.fullRemotePath).execute(client)
+                }.isSuccess
+            } else {
+                DavOperationQueue.markApplied(queued)
+                queued.isSuccess
+            }
         } catch (e: CreationException) {
             Log_OC.e(this, "Cannot create client", e)
             false
@@ -72,10 +81,16 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
 
         @Deprecated("Deprecated in Java")
         override fun doInBackground(vararg voids: Void?): Boolean = try {
-            val client = clientFactory.createNextcloudClient(user)
-            val emptyTrashbinFileOperation = EmptyTrashbinRemoteOperation()
-            val result = emptyTrashbinFileOperation.execute(client)
-            result.isSuccess
+            val client = clientFactory.create(user)
+            val queued = DavOperationQueue.tryTrash(client, null, null)
+            if (queued == null) {
+                FileOperationMonitor.executeLocal(client, "empty-trash", null) {
+                    EmptyTrashbinRemoteOperation().execute(clientFactory.createNextcloudClient(user))
+                }.isSuccess
+            } else {
+                DavOperationQueue.markApplied(queued)
+                queued.isSuccess
+            }
         } catch (e: CreationException) {
             Log_OC.e(this, "Cannot create client", e)
             false

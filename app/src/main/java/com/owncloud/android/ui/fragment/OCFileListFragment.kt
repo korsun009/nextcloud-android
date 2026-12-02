@@ -32,7 +32,13 @@ import android.view.ViewGroup
 import androidx.annotation.IdRes
 import androidx.annotation.OptIn
 import androidx.annotation.StringRes
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.owncloud.android.operations.FileOperationMonitor
+import com.owncloud.android.operations.DavOperationQueue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.media3.common.util.UnstableApi
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -287,9 +293,66 @@ open class OCFileListFragment :
         return view
     }
 
+    private suspend fun trackVisibleFileOperations() {
+        var account: String? = null
+        var negotiatedAt = -MODE_REFRESH_MS
+        var serverMode = false
+        while (kotlin.coroutines.coroutineContext.isActive) {
+            val view = recyclerView
+            val adapter = view?.adapter as? OCFileListAdapter
+            val client = clientRepository.getOwncloudClient()
+            if (view != null && adapter != null && client != null && !MainApp.isOnlyOnDevice()) {
+                val root = client.filesDavUri.toString()
+                if (root != account) {
+                    adapter.updateBusyPaths(emptySet())
+                    negotiatedAt = -MODE_REFRESH_MS
+                    account = root
+                    serverMode = false
+                }
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - negotiatedAt >= MODE_REFRESH_MS) {
+                    val mode = withContext(Dispatchers.IO) { DavOperationQueue.discoverMode(client, root) }
+                    if (mode.error == null) {
+                        serverMode = mode == DavOperationQueue.Mode.SERVER
+                        negotiatedAt = now
+                    }
+                }
+                val paths = (0 until view.childCount).mapNotNull { child ->
+                    adapter.getItem(view.getChildAdapterPosition(view.getChildAt(child)))?.remotePath
+                }
+                val busy = if (serverMode) withContext(Dispatchers.IO) {
+                    try {
+                        FileOperationMonitor.busy(client, paths)
+                    } catch (_: java.io.IOException) {
+                        null
+                    } catch (_: org.json.JSONException) {
+                        null
+                    }
+                } else emptySet()
+                if (busy != null && view.adapter === adapter && clientRepository.getOwncloudClient()?.filesDavUri == client.filesDavUri) {
+                    val previousSelection = adapter.getCheckedItems().size
+                    adapter.updateBusyPaths(busy)
+                    if (adapter.getCheckedItems().size != previousSelection) {
+                        if (adapter.getCheckedItems().isEmpty()) exitSelectionMode() else activeActionMode?.invalidate()
+                    }
+                }
+            } else {
+                adapter?.updateBusyPaths(emptySet())
+                account = null
+            }
+            delay(BUSY_REFRESH_MS)
+        }
+    }
+
+    private fun isOperationBusy(file: OCFile): Boolean =
+        (recyclerView?.adapter as? OCFileListAdapter)?.isBusy(file) == true
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         listenEncryptionDialogResult()
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { trackVisibleFileOperations() }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -698,6 +761,7 @@ open class OCFileListFragment :
     }
 
     override fun onLongItemClicked(file: OCFile): Boolean {
+        if (isOperationBusy(file)) return true
         val activity = activity ?: return true
 
         if (activeActionMode != null) {
@@ -717,6 +781,7 @@ open class OCFileListFragment :
 
     @OptIn(markerClass = [UnstableApi::class])
     override fun onItemClicked(file: OCFile?, sourceView: View?) {
+        if (file != null && isOperationBusy(file)) return
         if (file == null) {
             Log_OC.w(TAG, "Ignoring click on a null list item")
             return
@@ -873,22 +938,24 @@ open class OCFileListFragment :
 
     //region File actions
     fun openActionsMenu(filesCount: Int, checkedFiles: Set<OCFile>, isOverflow: Boolean) {
+        val available = checkedFiles.filterNotTo(linkedSetOf(), ::isOperationBusy)
+        if (available.isEmpty()) return
         val storageManager = requireContainerActivity().storageManager
         val accountName = accountManager.user.accountName
         actionsMenuThrottle.launch(viewLifecycleOwner.lifecycleScope) {
-            val actionsToHide = FileAction.getFileListActionsToHide(checkedFiles)
-            val mimeType = checkedFiles.first().resolveMimeType()
+            val actionsToHide = FileAction.getFileListActionsToHide(available)
+            val mimeType = available.first().resolveMimeType()
             val endpoints = withContext(Dispatchers.IO) {
                 storageManager.getCapability(accountName).getClientIntegrationEndpoints(Type.CONTEXT_MENU, mimeType)
             }
             val bottomSheet = FileActionsBottomSheet.newInstance(
                 filesCount,
-                checkedFiles,
+                available,
                 isOverflow,
                 actionsToHide,
                 endpoints = endpoints
             )
-            showActionsBottomSheet(bottomSheet, checkedFiles)
+            showActionsBottomSheet(bottomSheet, available)
         }
     }
 
@@ -912,12 +979,13 @@ open class OCFileListFragment :
     }
 
     open fun onFileActionChosen(@IdRes itemId: Int, checkedFiles: Set<OCFile>): Boolean {
-        if (checkedFiles.isEmpty()) return false
-        if (handleListAction(itemId, checkedFiles)) return true
+        val available = checkedFiles.filterNotTo(linkedSetOf(), ::isOperationBusy)
+        if (available.isEmpty()) return false
+        if (handleListAction(itemId, available)) return true
 
         val containerActivity = containerActivity ?: return false
         val host = FileActionHost(containerActivity, parentFragmentManager, view, currentFile, activeActionMode)
-        val isHandled = fileActionHandler.handle(itemId, checkedFiles, host)
+        val isHandled = fileActionHandler.handle(itemId, available, host)
         if (isHandled && itemId in SELECTION_ENDING_ACTIONS) {
             exitSelectionMode()
         }
@@ -1505,6 +1573,8 @@ open class OCFileListFragment :
     //endregion
 
     companion object {
+        private const val BUSY_REFRESH_MS = 4000L
+        private const val MODE_REFRESH_MS = 60000L
         val TAG: String = OCFileListFragment::class.java.simpleName
 
         private val MY_PACKAGE = OCFileListFragment::class.java.`package`?.name ?: "com.owncloud.android.ui.fragment"

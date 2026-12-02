@@ -20,6 +20,9 @@ import org.apache.commons.httpclient.DefaultHttpMethodRetryHandler
 import org.apache.commons.httpclient.HttpMethodBase
 import org.apache.commons.httpclient.HttpStatus
 import org.apache.commons.httpclient.methods.GetMethod
+import org.apache.commons.httpclient.methods.PostMethod
+import org.apache.commons.httpclient.methods.StringRequestEntity
+import com.owncloud.android.lib.common.network.WebdavUtils
 import org.apache.commons.httpclient.methods.OptionsMethod
 import org.apache.commons.httpclient.params.HttpMethodParams
 import org.apache.jackrabbit.webdav.DavException
@@ -27,6 +30,7 @@ import org.apache.jackrabbit.webdav.client.methods.CopyMethod
 import org.apache.jackrabbit.webdav.client.methods.DavMethodBase
 import org.apache.jackrabbit.webdav.client.methods.DeleteMethod
 import org.apache.jackrabbit.webdav.client.methods.MoveMethod
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -96,7 +100,9 @@ internal object DavOperationQueue {
         if (previous != null) {
             return observeExisting(client, preferences, key, previous)
         }
-        if (!serverMode(client, filesRoot)) return null
+        val mode = discoverMode(client, filesRoot)
+        mode.error?.let { return RemoteOperationResult(it) }
+        if (mode == Mode.CLIENT) return null
 
         val method = createMutation(client, operation, source, destination)
         val pending = Pending(UUID.randomUUID().toString(), destination)
@@ -153,6 +159,128 @@ internal object DavOperationQueue {
         return observe(client, preferences, key, pending.copy(location = responseLocation))
     }
 
+    /** Returns null when the caller can use the original synchronous trash handler. */
+    @WorkerThread
+    fun tryTrash(client: OwnCloudClient, path: String?, identity: String?): RemoteOperationResult<Receipt>? {
+        val root = client.filesDavUri.toString()
+        val key = operationKey(root, "TRASH", path.orEmpty(), null, identity.orEmpty())
+        val prefs = getPreferences()
+        val pending = Pending(UUID.randomUUID().toString(), null)
+        fun resume(record: String): RemoteOperationResult<Receipt> {
+            val parsed = parsePending(record) ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
+            return observe(client, prefs, key, parsed, trash = true)
+        }
+        prefs.getString(key, null)?.let { return resume(it) }
+        val mode = discoverMode(client, root)
+        mode.error?.let { return RemoteOperationResult(it) }
+        if (mode == Mode.CLIENT) return null
+
+        val endpoint = client.baseUri.toString().trimEnd('/') + STATUS_PATH
+        // Check the lookup route before mutating, so a lost response remains recoverable.
+        val lookup = GetMethod(endpoint + "client-request/" + pending.requestId + "?format=json")
+        try {
+            lookup.setRequestHeader("OCS-APIRequest", "true")
+            val status = executeWithoutRedirect(client, lookup)
+            if (status == HttpStatus.SC_NOT_FOUND || status == HttpStatus.SC_METHOD_NOT_ALLOWED) {
+                if (ocsCode(lookup.getResponseBodyAsString(MAX_RESPONSE_BYTES)) != "operation_batch_not_found") return null
+            } else {
+                return RemoteOperationResult(false, status, lookup.responseHeaders)
+            }
+        } catch (_: IOException) {
+            return RemoteOperationResult(ResultCode.HOST_NOT_AVAILABLE)
+        } finally {
+            lookup.releaseConnection()
+        }
+        val payload = JSONObject().put("requestId", pending.requestId)
+        if (path != null) {
+            val entry = JSONObject().put("source", WebdavUtils.encodePath(path.trim('/')))
+            identity?.toLongOrNull()?.takeIf { it > 0 }?.let { entry.put("fileId", it) }
+            payload.put("operation", "delete").put("entries", JSONArray().put(entry))
+        }
+        val existing = synchronized(this) {
+            prefs.getString(key, null) ?: run {
+                if (!savePending(prefs, key, pending)) return RemoteOperationResult(ResultCode.UNKNOWN_ERROR)
+                null
+            }
+        }
+        if (existing != null) return resume(existing)
+
+        val url = if (path == null) endpoint + "empty-trash" else endpoint.trimEnd('/')
+        val post = PostMethod(url + "?format=json")
+        try {
+            post.setRequestHeader("OCS-APIRequest", "true")
+            post.requestEntity = StringRequestEntity(payload.toString(), "application/json", "UTF-8")
+            val code = executeWithoutRedirect(client, post)
+            if (definitiveDavResponse(code) && code >= HttpStatus.SC_BAD_REQUEST) {
+                val reason = ocsCode(post.getResponseBodyAsString(MAX_RESPONSE_BYTES))
+                clearPending(prefs, key, pending.requestId)
+                if (code == HttpStatus.SC_CONFLICT && reason in setOf("client_mode", "requires_client_session")) return null
+                return RemoteOperationResult(ResultCode.UNKNOWN_ERROR)
+            }
+        } catch (_: IOException) {
+            // Recover only by UUID. Repeating an empty-trash mutation could include newer deletions.
+        } finally {
+            post.releaseConnection()
+        }
+        return observe(client, prefs, key, pending, trash = true)
+    }
+
+    private fun ocsCode(body: String?): String? = try {
+        JSONObject(body.orEmpty()).getJSONObject("ocs").getJSONObject("data").optString("code")
+    } catch (_: JSONException) {
+        null
+    }
+
+    /** A trash snapshot may contain thousands of entries. Read only their outcomes. */
+    internal fun readTrashResult(reader: java.io.Reader): Pair<String, ResultCode?> {
+        val json = com.google.gson.stream.JsonReader(reader)
+        var status: String? = null
+        var sawEntries = false
+        var failure: Pair<String, ResultCode?>? = null
+        fun fields(consume: (String) -> Unit) {
+            json.beginObject()
+            while (json.hasNext()) consume(json.nextName())
+            json.endObject()
+        }
+        fields { outer ->
+            if (outer != "ocs") json.skipValue() else fields { key ->
+                if (key != "data") json.skipValue() else fields { field ->
+                    when (field) {
+                        "status" -> status = json.nextString()
+                        "entries" -> {
+                            sawEntries = true
+                            json.beginArray()
+                            while (json.hasNext()) {
+                                var state = ""
+                                var error = ""
+                                fields { property ->
+                                    when {
+                                        property == "status" -> state = json.nextString()
+                                        property == "error" && json.peek() == com.google.gson.stream.JsonToken.STRING -> error = json.nextString()
+                                        else -> json.skipValue()
+                                    }
+                                }
+                                if (state != "succeeded") {
+                                    val result = queuedResult(state, error) ?: ResultCode.WRONG_SERVER_RESPONSE
+                                    if (failure == null || state == "uncertain" || result == ResultCode.WRONG_SERVER_RESPONSE) {
+                                        failure = state to result
+                                    }
+                                }
+                            }
+                            json.endArray()
+                        }
+                        else -> json.skipValue()
+                    }
+                }
+            }
+        }
+        return when (status) {
+            "queued", "running" -> status.orEmpty() to null
+            "completed" if sawEntries -> failure ?: ("succeeded" to ResultCode.OK)
+            else -> status.orEmpty() to ResultCode.WRONG_SERVER_RESPONSE
+        }
+    }
+
     /** The caller has applied the successful operation to its local file state. */
     @JvmStatic
     @WorkerThread
@@ -179,7 +307,7 @@ internal object DavOperationQueue {
         }
     }
 
-    private fun executeWithoutRedirect(client: OwnCloudClient, method: HttpMethodBase, timeout: Int = READ_TIMEOUT): Int {
+    internal fun executeWithoutRedirect(client: OwnCloudClient, method: HttpMethodBase, timeout: Int = READ_TIMEOUT): Int {
         method.followRedirects = false
         method.params.soTimeout = timeout
         method.params.setParameter(HttpMethodParams.RETRY_HANDLER, DefaultHttpMethodRetryHandler(0, false))
@@ -188,21 +316,35 @@ internal object DavOperationQueue {
         return client.executeMethod(null, method, null)
     }
 
-    private fun serverMode(client: OwnCloudClient, filesRoot: String): Boolean {
+    internal enum class Mode(val error: ResultCode? = null) {
+        SERVER, CLIENT, UNAUTHORIZED(ResultCode.UNAUTHORIZED), FORBIDDEN(ResultCode.FORBIDDEN),
+        UNAVAILABLE(ResultCode.HOST_NOT_AVAILABLE), INVALID(ResultCode.WRONG_SERVER_RESPONSE)
+    }
+
+    internal fun discoverMode(client: OwnCloudClient, filesRoot: String): Mode {
         val options = OptionsMethod(filesRoot.trimEnd('/') + "/")
         return try {
             options.setRequestHeader(VERSION_HEADER, PROTOCOL_VERSION)
-            val status = executeWithoutRedirect(client, options)
-            status in HttpStatus.SC_OK until REDIRECTION_START &&
-                recognizesServerMode(
-                    options.getResponseHeader(VERSION_HEADER)?.value,
-                    options.getResponseHeader(MODE_HEADER)?.value
-                )
+            classifyMode(
+                executeWithoutRedirect(client, options),
+                options.getResponseHeader(VERSION_HEADER)?.value,
+                options.getResponseHeader(MODE_HEADER)?.value
+            )
         } catch (_: IOException) {
-            false
+            Mode.UNAVAILABLE
         } finally {
             options.releaseConnection()
         }
+    }
+
+    internal fun classifyMode(status: Int, version: String?, mode: String?): Mode = when {
+        status == HttpStatus.SC_UNAUTHORIZED -> Mode.UNAUTHORIZED
+        status == HttpStatus.SC_FORBIDDEN -> Mode.FORBIDDEN
+        status == HttpStatus.SC_METHOD_NOT_ALLOWED || status == HttpStatus.SC_NOT_IMPLEMENTED -> Mode.CLIENT
+        status !in HttpStatus.SC_OK until REDIRECTION_START -> Mode.UNAVAILABLE
+        recognizesServerMode(version, mode) -> Mode.SERVER
+        version != PROTOCOL_VERSION || mode == "client" -> Mode.CLIENT
+        else -> Mode.INVALID
     }
 
     internal fun recognizesServerMode(version: String?, mode: String?): Boolean =
@@ -263,36 +405,62 @@ internal object DavOperationQueue {
         client: OwnCloudClient,
         preferences: SharedPreferences,
         key: String,
-        pending: Pending
+        pending: Pending,
+        trash: Boolean = false
     ): RemoteOperationResult<Receipt> {
         val base = client.baseUri.toString()
-        val url = resolveStatusUrl(base, pending.location)
-            ?: base.trimEnd('/') + STATUS_PATH + "request/" + pending.requestId
+        val lookup = base.trimEnd('/') + STATUS_PATH + (if (trash) "client-request/" else "request/") + pending.requestId
+        var url = resolveStatusUrl(base, pending.location) ?: lookup
         val started = SystemClock.elapsedRealtime()
+        var lastConfirmed = started
+        var missingSince: Long? = null
         while (true) {
-            val remaining = observationTimeLeft(started, SystemClock.elapsedRealtime())
-            if (remaining == 0L) return RemoteOperationResult(ResultCode.TIMEOUT)
+            val remaining = observationTimeLeft(lastConfirmed, SystemClock.elapsedRealtime())
+            if (remaining == 0L) {
+                if (missingSince != null && SystemClock.elapsedRealtime() - missingSince >= BACKGROUND_POLL_AFTER) {
+                    // A fresh user action can re-evaluate the file or confirm a new trash snapshot.
+                    // This invocation never submits a second mutation or falls back to DAV.
+                    clearPending(preferences, key, pending.requestId)
+                    return RemoteOperationResult(ResultCode.CONFLICT)
+                }
+                return RemoteOperationResult(ResultCode.TIMEOUT)
+            }
             val status = GetMethod(url)
             try {
                 status.setRequestHeader("OCS-APIRequest", "true")
                 status.setRequestHeader("Accept", "application/json")
                 val code = executeWithoutRedirect(client, status, minOf(remaining.toInt(), READ_TIMEOUT))
+                val missing = code == HttpStatus.SC_NOT_FOUND && isMissingReceipt(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
+                if (missing && url != lookup) {
+                    url = lookup
+                    continue
+                }
+                missingSince = if (missing) missingSince ?: SystemClock.elapsedRealtime() else null
                 if (code == HttpStatus.SC_OK) {
-                    val (state, result) = readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
+                    val (state, result) = if (trash) {
+                        val stream = status.responseBodyAsStream ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
+                        stream.bufferedReader(Charsets.UTF_8).use(::readTrashResult)
+                    } else {
+                        readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
+                    }
                     if (result != null) {
                         return RemoteOperationResult<Receipt>(result).apply {
                             if (isSuccess) resultData = Receipt(key, pending.requestId, pending.destination)
                             if (canClearBeforeApply(state, result)) clearPending(preferences, key, pending.requestId)
                         }
                     }
+                    lastConfirmed = SystemClock.elapsedRealtime()
                 } else if (code == HttpStatus.SC_UNAUTHORIZED || code == HttpStatus.SC_FORBIDDEN ||
                     code in REDIRECTION_START..REDIRECTION_END
                 ) {
                     return RemoteOperationResult(false, code, status.responseHeaders)
                 }
             } catch (_: IOException) {
+                missingSince = null
                 // The operation may already be committed. Retain the UUID and repeat only GET.
             } catch (_: JSONException) {
+                return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
+            } catch (_: IllegalStateException) {
                 return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
             } finally {
                 status.releaseConnection()
@@ -301,13 +469,15 @@ internal object DavOperationQueue {
             try {
                 val now = SystemClock.elapsedRealtime()
                 val interval = if (now - started < BACKGROUND_POLL_AFTER) POLL_INTERVAL else BACKGROUND_POLL_INTERVAL
-                Thread.sleep(minOf(interval, observationTimeLeft(started, now)))
+                Thread.sleep(minOf(interval, observationTimeLeft(lastConfirmed, now)))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return RemoteOperationResult(ResultCode.CANCELLED)
             }
         }
     }
+
+    internal fun isMissingReceipt(body: String?): Boolean = ocsCode(body) == "operation_batch_not_found"
 
     internal fun observationTimeLeft(started: Long, now: Long): Long = (POLL_TIMEOUT - (now - started)).coerceAtLeast(0)
 

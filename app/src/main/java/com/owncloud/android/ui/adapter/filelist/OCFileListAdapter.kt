@@ -347,7 +347,7 @@ class OCFileListAdapter(
 
     override fun selectAll(value: Boolean) {
         if (value) {
-            ocFileListDelegate.addToCheckedFiles(files)
+            ocFileListDelegate.addToCheckedFiles(files.filterNot(::isBusy))
         } else {
             clearCheckedItems()
         }
@@ -376,6 +376,22 @@ class OCFileListAdapter(
     // endregion
 
     // region Public methods
+    private var busyPaths: Set<String> = emptySet()
+
+    fun isBusy(file: OCFile): Boolean = file.remotePath in busyPaths
+
+    fun updateBusyPaths(paths: Set<String>) {
+        if (paths == busyPaths) return
+        val changed = (busyPaths - paths) + (paths - busyPaths)
+        busyPaths = paths
+        files.forEachIndexed { index, file ->
+            if (file.remotePath in changed) {
+                if (isBusy(file)) removeCheckedFile(file)
+                notifyItemChanged(index + differ.headerOffset())
+            }
+        }
+    }
+
     fun getItem(position: Int): OCFile? = files.getOrNull(position - differ.headerOffset())
 
     fun bindRecommendedFilesHolder(holder: RecommendedFilesViewHolder, file: OCFile) = bindFile(holder, file)
@@ -639,6 +655,10 @@ class OCFileListAdapter(
         }
 
         bindMoreOptionsVisibility(holder)
+        (holder as RecyclerView.ViewHolder).itemView.apply {
+            alpha = if (isBusy(file)) BUSY_ALPHA else 1f
+            isEnabled = !isBusy(file)
+        }
         holder.fileFeaturesLayout?.setVisibleIf(holder.hasVisibleFeatureIndicators)
     }
 
@@ -669,6 +689,7 @@ class OCFileListAdapter(
     // endregion
 
     companion object {
+        private const val BUSY_ALPHA = 0.5f
         private val TAG = OCFileListAdapter::class.java.simpleName
 
         private const val FOOTER_ITEM_COUNT = 1

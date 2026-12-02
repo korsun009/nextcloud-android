@@ -612,6 +612,7 @@ public abstract class DrawerActivity extends ToolbarActivity
             DrawerMenuUtil.filterAssistantMenuItem(menu, capability, getResources());
         }
 
+        DrawerMenuUtil.removeMenuItem(menu, R.id.nav_file_operations, !(this instanceof FileDisplayActivity));
         DrawerMenuUtil.filterSearchMenuItems(menu, user);
         DrawerMenuUtil.setupHomeMenuItem(menu, getResources());
         DrawerMenuUtil.removeMenuItem(menu, R.id.nav_community, !getResources().getBoolean(R.bool.participate_enabled));
@@ -644,6 +645,8 @@ public abstract class DrawerActivity extends ToolbarActivity
             }
         } else if (itemId == R.id.nav_on_device) {
             showOnDeviceFiles();
+        } else if (itemId == R.id.nav_file_operations) {
+            new FileOperationsSheet().show(getSupportFragmentManager(), "fileOperations");
         } else if (itemId == R.id.nav_uploads) {
             resetOnlyPersonalAndOnDevice();
             pushFragment(NavigatorScreen.UploadList.INSTANCE);
