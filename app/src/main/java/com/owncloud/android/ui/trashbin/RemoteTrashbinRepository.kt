@@ -33,6 +33,8 @@ import com.owncloud.android.ui.trashbin.TrashbinRepository.OperationCallback
 class RemoteTrashbinRepository internal constructor(private val user: User, private val clientFactory: ClientFactory) :
     TrashbinRepository {
 
+    private var listedRootNames = emptyMap<Pair<String, Long>, String>()
+
     override fun removeTrashbinFile(file: TrashbinFile?, callback: OperationCallback?) {
         RemoveTrashbinFileTask(user, clientFactory, file, callback).execute()
     }
@@ -70,19 +72,20 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
     }
 
     override fun emptyTrashbin(callback: OperationCallback?) {
-        EmptyTrashbinTask(user, clientFactory, callback).execute()
+        EmptyTrashbinTask(user, clientFactory, listedRootNames, callback).execute()
     }
 
     private class EmptyTrashbinTask(
         private val user: User,
         private val clientFactory: ClientFactory,
+        private val listedNames: Map<Pair<String, Long>, String>,
         private val callback: OperationCallback?
     ) : AsyncTask<Void?, Void?, Boolean>() {
 
         @Deprecated("Deprecated in Java")
         override fun doInBackground(vararg voids: Void?): Boolean = try {
             val client = clientFactory.create(user)
-            val queued = DavOperationQueue.tryTrash(client, null, null)
+            val queued = DavOperationQueue.tryTrash(client, null, null, listedNames = listedNames)
             if (queued == null) {
                 FileOperationMonitor.executeLocal(client, "empty-trash", null) {
                     EmptyTrashbinRemoteOperation().execute(clientFactory.createNextcloudClient(user))
@@ -136,14 +139,12 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
 
     override fun getFolder(remotePath: String?, callback: LoadFolderCallback?) {
         callback?.let {
-            ReadRemoteTrashbinFolderTask(remotePath, user, clientFactory, it).execute()
+            ReadRemoteTrashbinFolderTask(remotePath, it).execute()
         }
     }
 
-    private class ReadRemoteTrashbinFolderTask(
+    private inner class ReadRemoteTrashbinFolderTask(
         private val remotePath: String?,
-        private val user: User,
-        private val clientFactory: ClientFactory,
         private val callback: LoadFolderCallback
     ) : AsyncTask<Void?, Void?, Boolean>() {
         private var trashbinFiles: List<TrashbinFile?>? = null
@@ -173,6 +174,14 @@ class RemoteTrashbinRepository internal constructor(private val user: User, priv
             super.onPostExecute(success)
 
             if (success) {
+                if (remotePath.orEmpty().trim('/').isEmpty()) {
+                    listedRootNames = trashbinFiles.orEmpty().asSequence().filterNotNull()
+                        .take(DavOperationQueue.MAX_TRASH_DETAILS)
+                        .mapNotNull { item ->
+                            val id = item.remoteId?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+                            (item.fullRemotePath.trim('/') to id) to item.fileName
+                        }.toMap()
+                }
                 callback.onSuccess(trashbinFiles)
             } else {
                 callback.onError(errorMessage)

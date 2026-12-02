@@ -265,19 +265,32 @@ class DavOperationQueueTest {
         val rows = (0 until count).joinToString(",") { n ->
             val name = if (n == 0) "trashbin/u/trash/file%20A+.txt" else ""
             val state = if (n == count - 1) "conflict" else "succeeded"
-            """{"status":"$state","ordinal":$n,"source":"$name"}"""
+            """{"status":"$state","ordinal":$n,"fileId":22,"source":"$name"}"""
         }
         val id = "b".repeat(32)
         val body = """{"ocs":{"data":{"status":"completed","id":"$id","total":$count,"entries":[$rows]}}}"""
-        val result = DavOperationQueue.readTrashResult(body.reader(), compact = true, knownNames = mapOf(0 to "earlier", 1 to "seen.txt"))
+        val result = DavOperationQueue.readTrashResult(
+            body.reader(), compact = true, knownNames = mapOf(0 to "earlier", 1 to "seen.txt"),
+            listedNames = mapOf(("trashbin/u/trash/file A+.txt" to 22L) to "original.d1234567890")
+        )
         assertEquals(id, result.id)
         assertEquals(count, result.total)
-        assertEquals("file A+.txt", result.entries.getValue(0).name)
+        assertEquals("original.d1234567890", result.entries.getValue(0).name)
         assertEquals("seen.txt", result.entries.getValue(1).name)
         assertEquals("#3", result.entries.getValue(2).name)
         assertEquals("conflict", result.entries.getValue(count - 1).state)
         assertEquals(DavOperationQueue.MAX_TRASH_DETAILS, result.entries.size)
         assertEquals(ResultCode.CONFLICT, result.result)
+    }
+
+    @Test
+    fun nativeTrashUsesAnOrdinalWhenTheDeletedObjectWasReplacedOrNotListed() {
+        val id = "a".repeat(32)
+        val rows = """{"ordinal":0,"source":"trashbin/u/trash/backend-key","fileId":2,"status":"succeeded"}"""
+        val body = """{"ocs":{"data":{"id":"$id","total":1,"status":"completed","entries":[$rows]}}}"""
+        val names = mapOf(("trashbin/u/trash/backend-key" to 1L) to "different.txt", ("trashbin/v/trash/backend-key" to 2L) to "wrong-owner")
+        val receipt = DavOperationQueue.readTrashResult(body.reader(), compact = true, listedNames = names)
+        assertEquals("#1", receipt.entries.getValue(0).name)
     }
 
     @Test(expected = JSONException::class)

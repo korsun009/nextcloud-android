@@ -181,13 +181,19 @@ internal object DavOperationQueue {
 
     /** Returns null when the caller can use the original synchronous trash handler. */
     @WorkerThread
-    fun tryTrash(client: OwnCloudClient, path: String?, identity: String?, name: String? = null): RemoteOperationResult<Receipt>? {
+    fun tryTrash(
+        client: OwnCloudClient,
+        path: String?,
+        identity: String?,
+        name: String? = null,
+        listedNames: Map<Pair<String, Long>, String> = emptyMap()
+    ): RemoteOperationResult<Receipt>? {
         val root = client.filesDavUri.toString()
         val key = operationKey(root, "TRASH", path.orEmpty(), null, identity.orEmpty())
         val prefs = getPreferences()
         val pending = Pending(UUID.randomUUID().toString(), null)
         val displayName = name ?: path?.trimEnd('/')?.substringAfterLast('/')
-        fun observeTrash(record: Pending, preview: Map<Int, String> = emptyMap()) = observe(client, prefs, key, record, preview, onTrash = { snapshot ->
+        fun observeTrash(record: Pending, preview: Map<Int, String> = emptyMap()) = observe(client, prefs, key, record, preview, listedNames, onTrash = { snapshot ->
             FileOperationMonitor.rememberTrash(root, record.requestId, snapshot, displayName)
         })
         fun resume(record: String): RemoteOperationResult<Receipt> {
@@ -241,7 +247,7 @@ internal object DavOperationQueue {
             val code = executeWithoutRedirect(client, post)
             if (compact && code == HttpStatus.SC_ACCEPTED) {
                 post.responseBodyAsStream?.bufferedReader(Charsets.UTF_8)?.use {
-                    val snapshot = readTrashResult(it, compact = true)
+                    val snapshot = readTrashResult(it, compact = true, listedNames = listedNames)
                     accepted = pending.copy(location = endpoint + checkNotNull(snapshot.id))
                     updateLocation(prefs, key, accepted)
                     preview = snapshot.entries.mapValues { item -> item.value.name }
@@ -290,7 +296,8 @@ internal object DavOperationQueue {
         reader: java.io.Reader,
         compact: Boolean = false,
         knownNames: Map<Int, String> = emptyMap(),
-        expectedBatch: String? = null
+        expectedBatch: String? = null,
+        listedNames: Map<Pair<String, Long>, String> = emptyMap()
     ): TrashObservation {
         val json = com.google.gson.stream.JsonReader(reader)
         var status: String? = null
@@ -320,12 +327,15 @@ internal object DavOperationQueue {
                                 var state = ""
                                 var error = ""
                                 var source = ""
+                                var fileId: Long? = null
                                 var ordinal = -1
                                 fields { property ->
                                     when {
                                         property == "status" -> state = json.nextString()
                                         compact && property == "ordinal" ->
                                             ordinal = json.nextString().toIntOrNull() ?: throw JSONException("Invalid trash ordinal")
+                                        compact && property == "fileId" && json.peek() != com.google.gson.stream.JsonToken.NULL ->
+                                            fileId = json.nextString().toLongOrNull()?.takeIf { it > 0 }
                                         compact && property == "source" -> source = json.nextString()
                                         property == "error" && json.peek() == com.google.gson.stream.JsonToken.STRING -> error = json.nextString()
                                         else -> json.skipValue()
@@ -335,15 +345,16 @@ internal object DavOperationQueue {
                                 val issue = state != "succeeded" && state != "running" && state != "queued"
                                 if (compact && (entries.size < MAX_TRASH_DETAILS || (issue && replaceable.isNotEmpty()))) {
                                     if (entries.size == MAX_TRASH_DETAILS) entries.remove(replaceable.removeLast())
-                                    val encoded = source.trimEnd('/').substringAfterLast('/')
-                                    val label = if (encoded.isEmpty()) knownNames[count].orEmpty() else {
+                                    // The DAV path identifies a deletion and may contain a timestamp or a backend key.
+                                    val label = if (source.isEmpty()) knownNames[count] else fileId?.let { id ->
                                         try {
-                                            java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")
+                                            val path = java.net.URLDecoder.decode(source.trim('/').replace("+", "%2B"), "UTF-8")
+                                            listedNames[path to id]
                                         } catch (_: IllegalArgumentException) {
-                                            encoded
+                                            null
                                         }
                                     }
-                                    entries[count] = FileOperationMonitor.Entry(label.ifEmpty { "#${count + 1}" }, state)
+                                    entries[count] = FileOperationMonitor.Entry(label ?: "#${count + 1}", state)
                                     if (!issue) replaceable.addLast(count)
                                 }
                                 count++
@@ -499,6 +510,7 @@ internal object DavOperationQueue {
         key: String,
         pending: Pending,
         preview: Map<Int, String> = emptyMap(),
+        listedNames: Map<Pair<String, Long>, String> = emptyMap(),
         onTrash: ((TrashObservation) -> Unit)? = null,
         onDavCompletion: (QueueEntry) -> Unit = {}
     ): RemoteOperationResult<Receipt> {
@@ -541,7 +553,7 @@ internal object DavOperationQueue {
                     val (state, result) = if (trash) {
                         val stream = status.responseBodyAsStream ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
                         val compact = status.getResponseHeader(RECEIPT_HEADER)?.value == COMPACT_RECEIPT
-                        val snapshot = stream.bufferedReader(Charsets.UTF_8).use { readTrashResult(it, compact, knownTrashNames, knownTrashBatch) }
+                        val snapshot = stream.bufferedReader(Charsets.UTF_8).use { readTrashResult(it, compact, knownTrashNames, knownTrashBatch, listedNames) }
                         if (compact) {
                             knownTrashBatch = snapshot.id
                             knownTrashNames = snapshot.entries.mapValues { it.value.name }
