@@ -9,9 +9,15 @@ The Android client negotiates queue version 1 with an authenticated DAV OPTIONS 
 
 Uploading file contents, restoring an item from the trash, encrypted operations and storage that requires a live user session continue using their existing transports. Servers without the extension support ordinary DAV operations.
 
+The current process remembers up to 50 finished operations per account, including a DAV operation whose compact server receipt leaves the visible history after completion. Receipt recovery updates the same request. The panel combines local and server records by batch ID and shows active operations first. Restarting the process clears this local history. The panel then displays the records still available from the server. An unconfirmed response never creates a successful entry.
+
+When a server handles the DAV request synchronously, a 207 Multi-Status response must confirm every child before the app marks the operation successful. A partial response or an unreadable outcome keeps the pending request for a status check before another mutation can be attempted.
+
 ## Verification
 
 The JVM suite is `DavOperationQueueTest`. The optional device test is `FileOperationQueueOnDeviceIT`. Install the debug client and register a dedicated disposable test account. Run only this instrumentation class, with `QUEUE_BASE_URL`, `QUEUE_USER_ID`, `QUEUE_MODE` (server or client) and `QUEUE_MOUNTS` (pipe-separated absolute mount paths, including / for home). The test creates a fresh directory, writes a file, renames it, copies it, moves it into a child directory and deletes it. It checks the execution route, destination bytes and source existence after each operation and removes its generated directory.
+
+Test fixture requests use a two-minute read timeout because creating a directory or reading a file can include a second network round trip to external storage. Protocol discovery and operation execution retain the timeouts of the installed app.
 
 Set QUEUE_DEST_MOUNT to an absolute mount path to check a copy to a second storage and a move back to the first. Each end gets its own unique temporary directory.
 
@@ -23,7 +29,7 @@ The server-queue extension was exercised with Android 16 on a Samsung Galaxy S22
 | --- | --- |
 | Rename, copy, move and delete | All four passed on home storage, local external storage, WebDAV, Garage S3, Windows SMB, SFTP with a password and with a key, a second Nextcloud instance, FTP, FTPS via Nextcloud, and Swift. |
 | Between storages | Copied from home to S3 and moved back. Repeated between key-authenticated SFTP and S3. |
-| Client execution mode | The app used synchronous DAV for all four operations on home storage. Renaming through the UI updated the local history. |
+| Client execution mode | Device instrumentation verified synchronous rename, copy, move, and delete on 12 routes. These included home storage, local external storage, WebDAV, Garage S3, SMB, both SFTP authentication methods, a second Nextcloud instance, FTP, direct FTPS, FTPS through a second Nextcloud instance, and Swift. Each run checked the source path and destination bytes. The installed app also listed a successful rename in Background operations after using the file row menu. |
 | Live reservations | During a ten-file copy to FTPS, the busy rows were disabled beside an available row. All rows became available after completion. |
 | Trash | Restoring preserved the original contents. The worker purged a selected item. Cancelling a full purge preserved nine items. Confirming it removed the nine captured items and the app displayed another item trashed after acceptance. |
 | External permissions | Read-only WebDAV and SMB rejected creation with 403. A session-authenticated WebDAV mount handled a move synchronously and retained the expected contents. |

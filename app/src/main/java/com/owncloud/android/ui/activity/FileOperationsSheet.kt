@@ -95,7 +95,7 @@ class FileOperationsSheet : BottomSheetDialogFragment() {
                             } else {
                                 id?.let { FileOperationMonitor.details(client, it) } ?: emptyList()
                             }
-                            (local + remote) to entries
+                            FileOperationMonitor.merge(local, remote) to entries
                         } catch (_: IOException) {
                             null
                         } catch (_: JSONException) {

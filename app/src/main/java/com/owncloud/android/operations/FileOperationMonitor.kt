@@ -33,7 +33,39 @@ internal object FileOperationMonitor {
     )
     data class Entry(val name: String, val state: String)
 
-    private val local = LinkedHashMap<String, Pair<String, Batch>>()
+    internal class History {
+        private val accounts = mutableMapOf<String, LinkedHashMap<String, Batch>>()
+
+        @Synchronized
+        fun put(account: String, requestId: String, batch: Batch) {
+            val entries = accounts.getOrPut(account) { LinkedHashMap() }
+            entries.remove(requestId)
+            entries[requestId] = batch
+            val completed = entries.filterValues { it.done == 1 }.keys
+            completed.take((completed.size - 50).coerceAtLeast(0)).forEach(entries::remove)
+        }
+
+        @Synchronized
+        fun list(account: String): List<Batch> = accounts[account]?.values?.toList()?.asReversed().orEmpty()
+    }
+
+    private val history = History()
+
+    fun rememberDav(
+        account: String,
+        requestId: String,
+        batchId: String?,
+        operation: String,
+        source: String,
+        destination: String?,
+        state: String
+    ) {
+        val name = source.trimEnd('/').substringAfterLast('/')
+        val action = if (operation == "MOVE" &&
+            source.trimEnd('/').substringBeforeLast('/') == destination?.trimEnd('/')?.substringBeforeLast('/')
+        ) "rename" else operation.lowercase(java.util.Locale.ROOT)
+        history.put(account, requestId, Batch(batchId ?: "request-$requestId", action, state, 1, 1, name))
+    }
 
     @JvmStatic
     fun <T> executeLocal(
@@ -46,22 +78,21 @@ internal object FileOperationMonitor {
         val account = client.filesDavUri.toString()
         val id = "local-" + java.util.UUID.randomUUID()
         val batch = Batch(id, operation, "running", 1, 0, name)
-        synchronized(local) { local[id] = account to batch }
+        history.put(account, id, batch)
         var state = "uncertain"
         try {
             return request.get().also { state = if (it.isSuccess) "succeeded" else "failed" }
         } finally {
-            synchronized(local) {
-                local[id] = account to batch.copy(state = state, done = 1)
-                val completed = local.filterValues { it.second.done == 1 }.keys
-                completed.take((completed.size - 50).coerceAtLeast(0)).forEach(local::remove)
-            }
+            history.put(account, id, batch.copy(state = state, done = 1))
         }
     }
 
-    fun localBatches(client: OwnCloudClient): List<Batch> = synchronized(local) {
-        local.values.filter { it.first == client.filesDavUri.toString() }.map { it.second }.asReversed()
-    }
+    fun localBatches(client: OwnCloudClient): List<Batch> = history.list(client.filesDavUri.toString())
+
+    // A feed response read just before completion can still contain the same active server batch.
+    fun merge(local: List<Batch>, remote: List<Batch>): List<Batch> = (local + remote)
+        .distinctBy { it.id }
+        .sortedByDescending { it.state == "queued" || it.state == "running" }
 
     fun recent(client: OwnCloudClient): List<Batch> {
         val url = client.baseUri.toString().trimEnd('/') + BASE

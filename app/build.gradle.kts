@@ -111,8 +111,8 @@ android {
         targetSdk = 36
         // mayor.minor.hotfix.increment (for increment: 01-50=Alpha / 51-89=RC / 90-99=stable)
         // xx   .xxx  .xx    .xx
-        versionCode = 350010090
-        versionName = "35.1.0"
+        versionCode = 350010190
+        versionName = "35.1.1"
 
         buildConfigField("boolean", "CI", ciBuild.toString())
         buildConfigField("boolean", "RUNTIME_PERF_ANALYSIS", perfAnalysis.toString())

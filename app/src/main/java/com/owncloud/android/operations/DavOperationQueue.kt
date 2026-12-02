@@ -96,9 +96,17 @@ internal object DavOperationQueue {
         val filesRoot = client.filesDavUri.toString()
         val key = operationKey(filesRoot, operation, source, destination, remoteId)
         val preferences = getPreferences()
+        fun observeDav(pending: Pending): RemoteOperationResult<Receipt> =
+            observe(client, preferences, key, pending) { entry ->
+                FileOperationMonitor.rememberDav(
+                    filesRoot, pending.requestId, entry.id, operation, source, pending.destination, entry.state
+                )
+            }
+        fun resume(record: String): RemoteOperationResult<Receipt> =
+            parsePending(record)?.let(::observeDav) ?: RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
         val previous = synchronized(this) { preferences.getString(key, null) }
         if (previous != null) {
-            return observeExisting(client, preferences, key, previous)
+            return resume(previous)
         }
         val mode = discoverMode(client, filesRoot)
         mode.error?.let { return RemoteOperationResult(it) }
@@ -113,7 +121,7 @@ internal object DavOperationQueue {
             }
         }
         if (existing != null) {
-            return observeExisting(client, preferences, key, existing)
+            return resume(existing)
         }
 
         val responseLocation = try {
@@ -143,7 +151,15 @@ internal object DavOperationQueue {
                         return null
                     }
                     val result = davResult(operation, code, method)
-                    clearPending(preferences, key, pending.requestId)
+                    FileOperationMonitor.rememberDav(
+                        filesRoot, pending.requestId, null, operation, source, destination,
+                        when {
+                            result.isSuccess -> "succeeded"
+                            result.code == ResultCode.WRONG_SERVER_RESPONSE -> "uncertain"
+                            else -> "failed"
+                        }
+                    )
+                    if (canClearSynchronousReceipt(code, result.code)) clearPending(preferences, key, pending.requestId)
                     return result
                 }
 
@@ -156,7 +172,7 @@ internal object DavOperationQueue {
         } finally {
             method.releaseConnection()
         }
-        return observe(client, preferences, key, pending.copy(location = responseLocation))
+        return observeDav(pending.copy(location = responseLocation))
     }
 
     /** Returns null when the caller can use the original synchronous trash handler. */
@@ -372,33 +388,34 @@ internal object DavOperationQueue {
     }
 
     private fun davResult(operation: String, code: Int, method: DavMethodBase): RemoteOperationResult<Receipt> {
-        if (operation == "DELETE") {
-            val deleted = code in HttpStatus.SC_OK until REDIRECTION_START || code == HttpStatus.SC_NOT_FOUND
-            return RemoteOperationResult(deleted, method)
-        }
-        if (code == HttpStatus.SC_PRECONDITION_FAILED) return RemoteOperationResult(ResultCode.INVALID_OVERWRITE)
         if (code == HttpStatus.SC_MULTI_STATUS) {
-            val failed = method.responseBodyAsMultiStatus.responses.any {
-                it.status?.firstOrNull()?.statusCode?.let { status -> status >= REDIRECTION_START } == true
+            val statuses = method.responseBodyAsMultiStatus.responses.map { response ->
+                response.status.orEmpty().map { it.statusCode }
             }
-            if (failed) {
-                return RemoteOperationResult(
-                    if (operation == "MOVE") ResultCode.PARTIAL_MOVE_DONE else ResultCode.PARTIAL_COPY_DONE
-                )
-            }
-            return RemoteOperationResult(true, method)
+            return RemoteOperationResult(multiStatusResult(operation, statuses))
         }
-        return RemoteOperationResult(code == HttpStatus.SC_CREATED || code == HttpStatus.SC_NO_CONTENT, method)
+        val success = when (operation) {
+            "DELETE" -> code == HttpStatus.SC_OK || code == HttpStatus.SC_NO_CONTENT || code == HttpStatus.SC_NOT_FOUND
+            else -> code == HttpStatus.SC_CREATED || code == HttpStatus.SC_NO_CONTENT
+        }
+        if (success) return RemoteOperationResult(true, method)
+        if (code in HttpStatus.SC_OK until REDIRECTION_START) return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
+        if (code == HttpStatus.SC_PRECONDITION_FAILED) return RemoteOperationResult(ResultCode.INVALID_OVERWRITE)
+        return RemoteOperationResult(false, method)
     }
 
-    private fun observeExisting(
-        client: OwnCloudClient,
-        preferences: SharedPreferences,
-        key: String,
-        record: String
-    ): RemoteOperationResult<Receipt> {
-        val pending = parsePending(record) ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
-        return observe(client, preferences, key, pending)
+    // A partial collection may already contain committed changes. Reconcile by GET on retry.
+    internal fun canClearSynchronousReceipt(status: Int, result: ResultCode): Boolean =
+        result != ResultCode.WRONG_SERVER_RESPONSE && (status != HttpStatus.SC_MULTI_STATUS || result == ResultCode.OK)
+
+    internal fun multiStatusResult(operation: String, statuses: List<List<Int>>): ResultCode {
+        if (statuses.isEmpty() || statuses.any { it.isEmpty() }) return ResultCode.WRONG_SERVER_RESPONSE
+        if (statuses.all { row -> row.all { it in HttpStatus.SC_OK until REDIRECTION_START } }) return ResultCode.OK
+        return when (operation) {
+            "MOVE" -> ResultCode.PARTIAL_MOVE_DONE
+            "COPY" -> ResultCode.PARTIAL_COPY_DONE
+            else -> ResultCode.UNKNOWN_ERROR
+        }
     }
 
     private fun observe(
@@ -406,11 +423,14 @@ internal object DavOperationQueue {
         preferences: SharedPreferences,
         key: String,
         pending: Pending,
-        trash: Boolean = false
+        trash: Boolean = false,
+        onDavCompletion: (QueueEntry) -> Unit = {}
     ): RemoteOperationResult<Receipt> {
         val base = client.baseUri.toString()
         val lookup = base.trimEnd('/') + STATUS_PATH + (if (trash) "client-request/" else "request/") + pending.requestId
-        var url = resolveStatusUrl(base, pending.location) ?: lookup
+        val location = resolveStatusUrl(base, pending.location)
+        val expectedBatch = location?.substringAfterLast('/')
+        var url = location ?: lookup
         val started = SystemClock.elapsedRealtime()
         var lastConfirmed = started
         var missingSince: Long? = null
@@ -441,7 +461,9 @@ internal object DavOperationQueue {
                         val stream = status.responseBodyAsStream ?: return RemoteOperationResult(ResultCode.WRONG_SERVER_RESPONSE)
                         stream.bufferedReader(Charsets.UTF_8).use(::readTrashResult)
                     } else {
-                        readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES))
+                        val entry = readQueueEntry(status.getResponseBodyAsString(MAX_RESPONSE_BYTES), expectedBatch)
+                        if (entry.result != null && entry.result != ResultCode.WRONG_SERVER_RESPONSE) onDavCompletion(entry)
+                        entry.state to entry.result
                     }
                     if (result != null) {
                         return RemoteOperationResult<Receipt>(result).apply {
@@ -481,12 +503,17 @@ internal object DavOperationQueue {
 
     internal fun observationTimeLeft(started: Long, now: Long): Long = (POLL_TIMEOUT - (now - started)).coerceAtLeast(0)
 
-    internal fun readQueueEntry(body: String): Pair<String, ResultCode?> {
-        val entries = JSONObject(body).getJSONObject("ocs").getJSONObject("data").getJSONArray("entries")
+    internal data class QueueEntry(val id: String, val state: String, val result: ResultCode?)
+
+    internal fun readQueueEntry(body: String, expectedBatch: String? = null): QueueEntry {
+        val data = JSONObject(body).getJSONObject("ocs").getJSONObject("data")
+        val id = data.getString("id")
+        if (!batchPath.matches(id) || (expectedBatch != null && id != expectedBatch)) throw JSONException("Invalid file operation ID")
+        val entries = data.getJSONArray("entries")
         if (entries.length() != 1) throw JSONException("Expected exactly one file operation")
         val entry = entries.getJSONObject(0)
         val state = entry.getString("status")
-        return state to queuedResult(state, entry.optString("error"))
+        return QueueEntry(id, state, queuedResult(state, entry.optString("error")))
     }
 
     internal fun canClearBeforeApply(state: String, result: ResultCode): Boolean =

@@ -106,11 +106,77 @@ class DavOperationQueueTest {
     }
 
     @Test
+    fun synchronousFallbackReadsEveryChildStatusIncludingPartialDelete() {
+        val mixed = listOf(listOf(204), listOf(200, 423))
+        assertEquals(ResultCode.UNKNOWN_ERROR, DavOperationQueue.multiStatusResult("DELETE", mixed))
+        assertEquals(ResultCode.PARTIAL_MOVE_DONE, DavOperationQueue.multiStatusResult("MOVE", mixed))
+        assertEquals(ResultCode.PARTIAL_COPY_DONE, DavOperationQueue.multiStatusResult("COPY", mixed))
+        assertEquals(ResultCode.WRONG_SERVER_RESPONSE, DavOperationQueue.multiStatusResult("DELETE", listOf(emptyList())))
+        assertEquals(ResultCode.WRONG_SERVER_RESPONSE, DavOperationQueue.multiStatusResult("DELETE", emptyList()))
+        assertEquals(ResultCode.OK, DavOperationQueue.multiStatusResult("DELETE", listOf(listOf(204))))
+        assertFalse(DavOperationQueue.canClearSynchronousReceipt(207, ResultCode.WRONG_SERVER_RESPONSE))
+        assertFalse(DavOperationQueue.canClearSynchronousReceipt(207, ResultCode.PARTIAL_MOVE_DONE))
+        assertFalse(DavOperationQueue.canClearSynchronousReceipt(207, ResultCode.UNKNOWN_ERROR))
+        assertFalse(DavOperationQueue.canClearSynchronousReceipt(206, ResultCode.WRONG_SERVER_RESPONSE))
+        assertTrue(DavOperationQueue.canClearSynchronousReceipt(403, ResultCode.FORBIDDEN))
+        assertTrue(DavOperationQueue.canClearSynchronousReceipt(207, ResultCode.OK))
+    }
+
+    @Test
     fun readsResultFromOcsEnvelope() {
-        val pending = """{"ocs":{"data":{"entries":[{"status":"running"}]}}}"""
-        val complete = """{"ocs":{"data":{"entries":[{"status":"succeeded"}]}}}"""
-        assertEquals("running" to null, DavOperationQueue.readQueueEntry(pending))
-        assertEquals("succeeded" to ResultCode.OK, DavOperationQueue.readQueueEntry(complete))
+        val id = "a".repeat(32)
+        val pending = """{"ocs":{"data":{"id":"$id","entries":[{"status":"running"}]}}}"""
+        val complete = """{"ocs":{"data":{"id":"$id","entries":[{"status":"succeeded"}]}}}"""
+        assertEquals(DavOperationQueue.QueueEntry(id, "running", null), DavOperationQueue.readQueueEntry(pending))
+        assertEquals(DavOperationQueue.QueueEntry(id, "succeeded", ResultCode.OK), DavOperationQueue.readQueueEntry(complete))
+    }
+
+    @Test(expected = JSONException::class)
+    fun refusesReceiptWithoutAValidBatchId() {
+        DavOperationQueue.readQueueEntry("""{"ocs":{"data":{"id":"wrong","entries":[{"status":"succeeded"}]}}}""")
+    }
+
+    @Test(expected = JSONException::class)
+    fun refusesAnotherBatchDuringReceiptRecovery() {
+        val another = "b".repeat(32)
+        DavOperationQueue.readQueueEntry("""{"ocs":{"data":{"id":"$another","entries":[{"status":"succeeded"}]}}}""", "a".repeat(32))
+    }
+
+    @Test
+    fun recoveredReceiptAppearsOnceAndOnlyForItsAccount() {
+        val history = FileOperationMonitor.History()
+        val batch = FileOperationMonitor.Batch("a".repeat(32), "rename", "running", 1, 0, "source.txt")
+        val uncertain = batch.copy(state = "uncertain", done = 1)
+        val success = batch.copy(state = "succeeded", done = 1)
+        val failure = batch.copy(state = "failed", done = 1, name = "other.txt")
+        history.put("alice", "same-request", uncertain)
+        history.put("bob", "same-request", failure)
+        history.put("alice", "same-request", success)
+        assertEquals(listOf(success), FileOperationMonitor.merge(history.list("alice"), listOf(batch)))
+        assertEquals(listOf(failure), history.list("bob"))
+        assertTrue(history.list("new-account").isEmpty())
+    }
+
+    @Test
+    fun keepsActiveOperationsAndBoundsCompletedHistoryPerAccount() {
+        val history = FileOperationMonitor.History()
+        val running = FileOperationMonitor.Batch("local-active", "copy", "running", 1, 0, "file.txt")
+        history.put("alice", running.id, running)
+        history.put("bob", "different", running.copy(id = "other", state = "failed", done = 1))
+        repeat(55) { i -> history.put("alice", "r$i", running.copy(id = "batch-$i", state = "failed", done = 1)) }
+        assertEquals(51, history.list("alice").size)
+        assertTrue(running in history.list("alice"))
+        assertEquals("other", history.list("bob").single().id)
+        assertFalse(history.list("alice").any { it.id == "batch-0" })
+    }
+
+    @Test
+    fun activeBatchesLeadCompletedHistoryWithoutReplacingConfirmedOutcomes() {
+        val completed = FileOperationMonitor.Batch("done", "delete", "succeeded", 1, 1, "one")
+        val queued = completed.copy(id = "waiting", state = "queued", done = 0)
+        val running = completed.copy(id = "active", state = "running", done = 0)
+        val stale = completed.copy(state = "running", done = 0)
+        assertEquals(listOf(queued, running, completed), FileOperationMonitor.merge(listOf(completed), listOf(queued, stale, running)))
     }
 
     @Test

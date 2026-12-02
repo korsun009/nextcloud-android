@@ -122,7 +122,8 @@ class FileOperationQueueOnDeviceIT {
     }
 
     private fun send(client: OwnCloudClient, method: HttpMethodBase): Pair<Int, ByteArray?> = try {
-        DavOperationQueue.executeWithoutRedirect(client, method) to method.getResponseBody(65536)
+        // Creating a fixture and reading its bytes can include a full external storage round trip.
+        DavOperationQueue.executeWithoutRedirect(client, method, 120_000) to method.getResponseBody(65536)
     } finally {
         method.releaseConnection()
     }
