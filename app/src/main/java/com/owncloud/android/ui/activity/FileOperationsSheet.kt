@@ -284,7 +284,15 @@ class FileOperationsSheet : BottomSheetDialogFragment() {
         }
         card.addView(LinearLayout(requireContext()).apply {
             addView(header, LinearLayout.LayoutParams(0,-2,1f))
-            if (batch.state != "preparing") addView(iconButton(R.drawable.ic_close, R.string.ops_forget) { confirmForget(batch.id) })
+            if (batch.state != "preparing") {
+                addView(iconButton(R.drawable.ic_close, R.string.ops_forget) {
+                    if (FileOperationMonitor.isActive(batch.state)) {
+                        confirmForget(batch.id)
+                    } else {
+                        act(batch.id, "forget", null)
+                    }
+                })
+            }
         })
         if (batch.done != null && batch.done < batch.total) card.addView(ProgressBar(requireContext(),null,android.R.attr.progressBarStyleHorizontal).apply {
             max = batch.total; progress = batch.done; progressTintList = android.content.res.ColorStateList.valueOf(accent)
