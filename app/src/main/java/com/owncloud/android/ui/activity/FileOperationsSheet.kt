@@ -145,18 +145,18 @@ class FileOperationsSheet : BottomSheetDialogFragment() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        dialog?.setOnKeyListener { _, key, event ->
-            if (key != android.view.KeyEvent.KEYCODE_Z || !event.isCtrlPressed) false
-            else {
-                if (event.action == android.view.KeyEvent.ACTION_UP && event.repeatCount == 0) {
-                    applyShortcut(if (event.isShiftPressed) "redo" else "undo")
+    override fun onCreateDialog(savedInstanceState: Bundle?): android.app.Dialog =
+        object : com.google.android.material.bottomsheet.BottomSheetDialog(requireContext(), theme) {
+            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                if (event.keyCode == android.view.KeyEvent.KEYCODE_Z && event.isCtrlPressed && !event.isAltPressed) {
+                    if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        applyShortcut(if (event.isShiftPressed) "redo" else "undo")
+                    }
+                    return true
                 }
-                true
+                return super.dispatchKeyEvent(event)
             }
         }
-    }
 
     private fun applyShortcut(action: String) {
         val batch = FileOperationMonitor.shortcuts.next(account ?: return, batches, action)
