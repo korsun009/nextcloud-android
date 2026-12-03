@@ -1014,17 +1014,26 @@ public class FileOperationsHelper {
      * @param inBackground  When 'true', do not show any loading dialog
      */
     public void removeFiles(Collection<OCFile> files, boolean onlyLocalCopy, boolean inBackground) {
+        removeFiles(files, onlyLocalCopy, inBackground, false);
+    }
+
+    public void removeFiles(Collection<OCFile> files, boolean onlyLocalCopy, boolean inBackground, boolean requireTrash) {
         for (OCFile file : files) {
-            removeFile(file, onlyLocalCopy, inBackground);
+            removeFile(file, onlyLocalCopy, inBackground, requireTrash);
         }
     }
 
     public void removeFile(OCFile file, boolean onlyLocalCopy, boolean inBackground) {
+        removeFile(file, onlyLocalCopy, inBackground, false);
+    }
+
+    private void removeFile(OCFile file, boolean onlyLocalCopy, boolean inBackground, boolean requireTrash) {
         Intent service = new Intent(fileActivity, OperationsService.class);
         service.setAction(OperationsService.ACTION_REMOVE);
         service.putExtra(OperationsService.EXTRA_ACCOUNT, fileActivity.getAccount());
         service.putExtra(OperationsService.EXTRA_FILE, file);
         service.putExtra(OperationsService.EXTRA_REMOVE_ONLY_LOCAL, onlyLocalCopy);
+        service.putExtra(OperationsService.EXTRA_REQUIRE_TRASH, requireTrash);
         service.putExtra(OperationsService.EXTRA_IN_BACKGROUND, inBackground);
         mWaitingForOpId = fileActivity.getOperationsServiceBinder().queueNewOperation(service);
     }

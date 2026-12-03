@@ -158,6 +158,8 @@ class FilesSpecificViewThemeUtils @Inject constructor(
         }
     }
 
+    fun primaryForeground(context: Context): Int = withScheme(context) { it.primary }
+
     fun primaryColorToHexString(context: Context): String = withScheme(context) { scheme ->
         colorUtil.colorToHexString(scheme.primary)
     }

@@ -1481,4 +1481,28 @@
         <item quantity="other">Экспорт начат (%d файла)</item>
     </plurals>
     <string name="file_operations_details_shown">Показано %1$d из %2$d</string>
+    <string name="ops_all">Все</string>
+    <string name="ops_active">Активные</string>
+    <string name="ops_errors">С ошибками</string>
+    <string name="ops_clear">Очистить очередь</string>
+    <string name="ops_retry">Повторить</string>
+    <string name="ops_undo">Отменить</string>
+    <string name="ops_redo">Вернуть</string>
+    <string name="ops_forget">Убрать</string>
+    <string name="ops_previous">Назад</string>
+    <string name="ops_preparing">Подготовка…</string>
+    <string name="ops_next">Далее</string>
+    <string name="ops_clear_confirm">Очистить свою очередь и остановить ожидающие действия? Уже выполненные изменения сохранятся.</string>
+    <string name="ops_forget_confirm">Убрать операцию и остановить оставшиеся действия?</string>
+    <string name="ops_action_error">Действие недоступно (%1$s)</string>
+    <string name="ops_open">Открыть</string>
+    <string name="ops_settings">Настройки операций</string>
+    <string name="ops_auto_open">Показывать уведомления об операциях</string>
+    <string name="ops_ask_delete">Спрашивать перед перемещением в корзину</string>
+    <string name="ops_unavailable">Недоступно</string>
+    <string name="ops_no_receipt">Не удалось подтвердить, что действие можно выполнить с этим файлом.</string>
+    <string name="ops_forbidden">У тебя нет прав на это действие.</string>
+    <string name="ops_changed">Файл или место назначения изменились.</string>
+    <string name="ops_busy">Файл занят другой операцией.</string>
+    <string name="ops_trash_required">Для перемещения в корзину нужно подключение к серверу.</string>
 </resources>
